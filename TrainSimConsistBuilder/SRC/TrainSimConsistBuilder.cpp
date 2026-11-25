@@ -161,6 +161,7 @@ LRESULT CALLBACK TabSubclassProc(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lPa
 #include "Updater.h"
 #include "AppLogging.h"
 #include "DatabaseManager.h"
+#include "../UI/AppSettingsWindow.h"
 CustomListControl g_ConsistList;
 CustomListControl g_AssetList;
 CustomListControl g_AssetList2;
@@ -227,13 +228,25 @@ HWND g_hClassicConsistView = NULL;
 static void ConfigureEditorUnitListColumns(bool isClassicView)
 {
     g_EditorUnitList.ClearColumns();
+    g_EditorUnitList.SetAutoFitLastColumn(!isClassicView);
     if (isClassicView)
     {
-        // Classic View: 4 columns (No. after checkbox and before Name, Name, Orientation, Status)
-        g_EditorUnitList.AddColumn(L"No.",          48,  1);
-        g_EditorUnitList.AddColumn(L"Name",        220,  0);
-        g_EditorUnitList.AddColumn(L"Orientation", 100,  0);
-        g_EditorUnitList.AddColumn(L"Status",      100,  0);
+        // Classic View: full 6-column tabular view matching Studio Grid
+        g_EditorUnitList.AddColumn(L"No.",              48,  1);
+        g_EditorUnitList.AddColumn(L"Name",             220, 0);
+        g_EditorUnitList.AddColumn(L"Type",             80,  0);
+        g_EditorUnitList.AddColumn(L"Status",           100, 0);
+        g_EditorUnitList.AddColumn(L"Orientation",      100, 0);
+        g_EditorUnitList.AddColumn(L"Folder",           180, 0);
+
+        bool visType   = DatabaseManager::GetSettingInt(L"ColVis_Classic_Type", 1) != 0;
+        bool visStatus = DatabaseManager::GetSettingInt(L"ColVis_Classic_Status", 1) != 0;
+        bool visOrient = DatabaseManager::GetSettingInt(L"ColVis_Classic_Orient", 1) != 0;
+        bool visParent = DatabaseManager::GetSettingInt(L"ColVis_Classic_Folder", 1) != 0;
+        g_EditorUnitList.SetColumnHidden(2, !visType);
+        g_EditorUnitList.SetColumnHidden(3, !visStatus);
+        g_EditorUnitList.SetColumnHidden(4, !visOrient);
+        g_EditorUnitList.SetColumnHidden(5, !visParent);
     }
     else
     {
@@ -243,9 +256,20 @@ static void ConfigureEditorUnitListColumns(bool isClassicView)
         g_EditorUnitList.AddColumn(L"Type",             80,  0);
         g_EditorUnitList.AddColumn(L"Status",           90,  0);
         g_EditorUnitList.AddColumn(L"Orientation",      90,  0);
-        g_EditorUnitList.AddColumn(L"Parent Directory", 200, 0);
+        g_EditorUnitList.AddColumn(L"Folder",           200, 0);
+
+        bool visType   = DatabaseManager::GetSettingInt(L"ColVis_Studio_Type", 1) != 0;
+        bool visStatus = DatabaseManager::GetSettingInt(L"ColVis_Studio_Status", 1) != 0;
+        bool visOrient = DatabaseManager::GetSettingInt(L"ColVis_Studio_Orient", 1) != 0;
+        bool visParent = DatabaseManager::GetSettingInt(L"ColVis_Studio_Folder", 1) != 0;
+        g_EditorUnitList.SetColumnHidden(2, !visType);
+        g_EditorUnitList.SetColumnHidden(3, !visStatus);
+        g_EditorUnitList.SetColumnHidden(4, !visOrient);
+        g_EditorUnitList.SetColumnHidden(5, !visParent);
     }
 }
+
+void ApplyAllCustomColumnVisibilities();
 
 static int GetUnitIndexFromListRow(int row)
 {
@@ -4416,22 +4440,13 @@ void ShowFilterPopup(HWND hWndList, int colIndex)
     }
     else if (hWndList == g_hEditorUnitList)
     {
-        if (g_ConsistViewMode == ConsistWorkspaceViewMode::ClassicView)
-        {
-            if (colIndex == 0)      allOptions = { L"1-16", L"17-26", L"27-36", L"37-46", L"47-56", L"57-60+" };
-            else if (colIndex == 1) allOptions = { L"0-9", L"A-H", L"I-P", L"Q-Z", L"Other" };
-            else if (colIndex == 2) allOptions = { L"Normal", L"Flipped" };
-            else if (colIndex == 3) allOptions = { L"Healthy", L"Missing Shape", L"Missing Stock", L"Corrupted Stock", L"Corrupted Shape", L"Fixed" };
-        }
-        else
-        {
-            if (colIndex == 0)      allOptions = { L"1-16", L"17-26", L"27-36", L"37-46", L"47-56", L"57-60+" };
-            else if (colIndex == 1) allOptions = { L"0-9", L"A-H", L"I-P", L"Q-Z", L"Other" };
-            else if (colIndex == 2) allOptions = { L"Engine", L"Wagon" };
-            else if (colIndex == 3) allOptions = { L"Healthy", L"Missing Shape", L"Missing Stock", L"Corrupted Stock", L"Corrupted Shape", L"Fixed" };
-            else if (colIndex == 4) allOptions = { L"Normal", L"Flipped" };
-            else if (colIndex == 5) allOptions = { L"0-9", L"A-H", L"I-P", L"Q-Z", L"Other" };
-        }
+        std::wstring colTitle = g_EditorUnitList.GetColumnTitle(colIndex);
+        if (colTitle == L"No.")                             allOptions = { L"1-16", L"17-26", L"27-36", L"37-46", L"47-56", L"57-60+" };
+        else if (colTitle == L"Name")                       allOptions = { L"0-9", L"A-H", L"I-P", L"Q-Z", L"Other" };
+        else if (colTitle == L"Type")                       allOptions = { L"Engine", L"Wagon" };
+        else if (colTitle == L"Status")                     allOptions = { L"Healthy", L"Missing Shape", L"Missing Stock", L"Corrupted Stock", L"Corrupted Shape", L"Fixed" };
+        else if (colTitle == L"Orientation")                allOptions = { L"Normal", L"Flipped" };
+        else if (colTitle == L"Folder" || colTitle == L"Parent Directory") allOptions = { L"0-9", L"A-H", L"I-P", L"Q-Z", L"Other" };
     }
 
     if (allOptions.empty()) return;
@@ -5151,93 +5166,54 @@ static void RefreshEditorUnitList(bool preserveSelection)
                 continue;
         }
 
-        if (isClassic)
+        // 6 columns across both Studio Grid & Classic View (0: No., 1: Name, 2: Type, 3: Status, 4: Orientation, 5: Folder)
+        if (!filters0.empty())
         {
-            // Classic View: 4 columns (0: No., 1: Name, 2: Orientation, 3: Status)
-            if (!filters0.empty())
+            bool match = false;
+            for (const auto& f : filters0)
             {
-                bool match = false;
-                for (const auto& f : filters0)
-                {
-                    if (f == L"1-16" && originalNo >= 1 && originalNo <= 16) match = true;
-                    else if (f == L"17-26" && originalNo >= 17 && originalNo <= 26) match = true;
-                    else if (f == L"27-36" && originalNo >= 27 && originalNo <= 36) match = true;
-                    else if (f == L"37-46" && originalNo >= 37 && originalNo <= 46) match = true;
-                    else if (f == L"47-56" && originalNo >= 47 && originalNo <= 56) match = true;
-                    else if (f == L"57-60+" && originalNo >= 57) match = true;
-                }
-                if (!match) continue;
+                if (f == L"1-16" && originalNo >= 1 && originalNo <= 16) match = true;
+                else if (f == L"17-26" && originalNo >= 17 && originalNo <= 26) match = true;
+                else if (f == L"27-36" && originalNo >= 27 && originalNo <= 36) match = true;
+                else if (f == L"37-46" && originalNo >= 37 && originalNo <= 46) match = true;
+                else if (f == L"47-56" && originalNo >= 47 && originalNo <= 56) match = true;
+                else if (f == L"57-60+" && originalNo >= 57) match = true;
             }
-            if (!filters1.empty())
-            {
-                if (!MatchLetterFilter(unit.uid, filters1)) continue;
-            }
-            if (!filters2.empty())
-            {
-                bool match = false;
-                for (const auto& f : filters2) if (f == unitOrient) match = true;
-                if (!match) continue;
-            }
-            if (!filters3.empty())
-            {
-                bool match = false;
-                for (const auto& f : filters3) if (f == unitStatus) match = true;
-                if (!match) continue;
-            }
-
-            g_EditorUnitList.AddItem({ unitNo, unit.uid, unitOrient, unitStatus });
+            if (!match) continue;
         }
-        else
+
+        if (!filters1.empty())
         {
-            // Studio Grid: 6 columns (0: No., 1: Name, 2: Type, 3: Status, 4: Orientation, 5: Parent)
-            if (!filters0.empty())
-            {
-                bool match = false;
-                for (const auto& f : filters0)
-                {
-                    if (f == L"1-16" && originalNo >= 1 && originalNo <= 16) match = true;
-                    else if (f == L"17-26" && originalNo >= 17 && originalNo <= 26) match = true;
-                    else if (f == L"27-36" && originalNo >= 27 && originalNo <= 36) match = true;
-                    else if (f == L"37-46" && originalNo >= 37 && originalNo <= 46) match = true;
-                    else if (f == L"47-56" && originalNo >= 47 && originalNo <= 56) match = true;
-                    else if (f == L"57-60+" && originalNo >= 57) match = true;
-                }
-                if (!match) continue;
-            }
-
-            if (!filters1.empty())
-            {
-                if (!MatchLetterFilter(unit.uid, filters1)) continue;
-            }
-
-            if (!filters2.empty())
-            {
-                bool match = false;
-                for (const auto& f : filters2) if (f == unitType) match = true;
-                if (!match) continue;
-            }
-
-            if (!filters3.empty())
-            {
-                bool match = false;
-                for (const auto& f : filters3) if (f == unitStatus) match = true;
-                if (!match) continue;
-            }
-
-            if (!filters4.empty())
-            {
-                bool match = false;
-                for (const auto& f : filters4) if (f == unitOrient) match = true;
-                if (!match) continue;
-            }
-
-            if (!filters5.empty())
-            {
-                if (!MatchLetterFilter(unit.parentDir, filters5)) continue;
-            }
-
-            g_EditorUnitList.AddItem({ unitNo, unit.uid, unitType, unitStatus, unitOrient, unit.parentDir });
+            if (!MatchLetterFilter(unit.uid, filters1)) continue;
         }
+
+        if (!filters2.empty())
+        {
+            bool match = false;
+            for (const auto& f : filters2) if (f == unitType) match = true;
+            if (!match) continue;
+        }
+
+        if (!filters3.empty())
+        {
+            bool match = false;
+            for (const auto& f : filters3) if (f == unitStatus) match = true;
+            if (!match) continue;
+        }
+
+        if (!filters4.empty())
+        {
+            bool match = false;
+            for (const auto& f : filters4) if (f == unitOrient) match = true;
+            if (!match) continue;
+        }
+
+        if (!filters5.empty())
+        {
+            if (!MatchLetterFilter(unit.parentDir, filters5)) continue;
+        }
+
+        g_EditorUnitList.AddItem({ unitNo, unit.uid, unitType, unitStatus, unitOrient, unit.parentDir });
 
         int rowIndex = g_EditorUnitList.GetItemCount() - 1;
         if (g_CheckedConsistUnits.count((int)i) > 0)
@@ -5315,6 +5291,197 @@ static void RefreshEditorUnitList(bool preserveSelection)
     }
     g_EditorUnitList.SetScrollY(savedScrollY);
     UpdateUnitPreviewFromSelected();
+}
+
+static void UpdateConsistUnitsHeaderAndViews()
+{
+    if (g_hSectionUnits)
+    {
+        int total = (int)g_LoadedConsistUnits.size();
+        int broken = 0;
+        for (const auto& unit : g_LoadedConsistUnits)
+        {
+            bool isUnitBroken = false;
+            if (unit.uid.empty() || unit.parentDir.empty())
+            {
+                isUnitBroken = true;
+            }
+            else
+            {
+                std::wstring ext = unit.isEngine ? L".eng" : L".wag";
+                std::wstring unitPath = g_szBasePath;
+                if (!unitPath.empty() && unitPath.back() != L'\\')
+                    unitPath += L'\\';
+                unitPath += L"TRAINS\\TRAINSET\\" + unit.parentDir + L"\\" + unit.uid + ext;
+
+                DWORD attr = GetFileAttributesW(unitPath.c_str());
+                if (attr == INVALID_FILE_ATTRIBUTES || (attr & FILE_ATTRIBUTE_DIRECTORY))
+                {
+                    isUnitBroken = true;
+                }
+            }
+            if (isUnitBroken) broken++;
+        }
+
+        wchar_t szUnitsText[128];
+        swprintf_s(szUnitsText, 128, L"Consist Units [ Total Units: %d • Broken: %d ]", total, broken);
+        SetWindowTextW(g_hSectionUnits, szUnitsText);
+
+        if (g_hVisualConsistView)
+        {
+            VisualConsistView_SetUnits(g_hVisualConsistView, g_LoadedConsistUnits, g_szBasePath);
+        }
+    }
+
+    UpdateConsistMetricsUI();
+
+    if (g_hClassicConsistView && IsWindow(g_hClassicConsistView))
+    {
+        wchar_t szFile[256] = { 0 }, szCfg[256] = { 0 }, szName[256] = { 0 }, szVel[256] = { 0 }, szPerf[256] = { 0 };
+        if (g_hEditFileName) GetWindowTextW(g_hEditFileName, szFile, 256);
+        if (g_hEditTrainCfgId) GetWindowTextW(g_hEditTrainCfgId, szCfg, 256);
+        if (g_hEditTrainName) GetWindowTextW(g_hEditTrainName, szName, 256);
+        if (g_hEditMaxVelocity) GetWindowTextW(g_hEditMaxVelocity, szVel, 256);
+        if (g_hEditPerfFactor) GetWindowTextW(g_hEditPerfFactor, szPerf, 256);
+
+        ClassicConsistView_SetConsistMetadata(g_hClassicConsistView, szFile, szCfg, szName, szVel, szPerf);
+        ClassicConsistView_SetUnits(g_hClassicConsistView, g_LoadedConsistUnits, g_szBasePath, szName, szFile);
+        ClassicConsistView_SetSelectedIndices(g_hClassicConsistView, GetSelectedConsistUnitIndices());
+        if (g_ConsistViewMode == ConsistWorkspaceViewMode::ClassicView)
+        {
+            ClassicConsistView_SetDesiredListWidth(g_hClassicConsistView, g_EditorUnitList.GetDesiredWidth());
+        }
+    }
+}
+
+static void UpdateConsistUnitRowsInPlace(const std::vector<int>& changedUnitIndices)
+{
+    if (changedUnitIndices.empty()) return;
+
+    // Check if table has active column filters or search; if so, full refresh is safest
+    bool hasFilters = false;
+    for (int col = 0; col < 6; ++col)
+    {
+        if (!g_EditorUnitList.GetActiveFilters(col).empty())
+        {
+            hasFilters = true;
+            break;
+        }
+    }
+    if (g_ConsistViewMode == ConsistWorkspaceViewMode::ClassicView && g_hClassicConsistView)
+    {
+        if (!ClassicConsistView_GetSearchQuery(g_hClassicConsistView).empty())
+        {
+            hasFilters = true;
+        }
+    }
+
+    if (hasFilters)
+    {
+        RefreshEditorUnitList(true);
+        return;
+    }
+
+    std::unordered_set<int> changedSet(changedUnitIndices.begin(), changedUnitIndices.end());
+    bool isClassic = (g_ConsistViewMode == ConsistWorkspaceViewMode::ClassicView);
+    std::wstring activeConsistKey = GetCurrentActiveConsistKey();
+
+    int itemCount = g_EditorUnitList.GetItemCount();
+    for (int r = 0; r < itemCount; ++r)
+    {
+        int unitIdx = GetUnitIndexFromListRow(r);
+        if (unitIdx < 0 || changedSet.count(unitIdx) == 0 || unitIdx >= (int)g_LoadedConsistUnits.size())
+            continue;
+
+        const auto& unit = g_LoadedConsistUnits[unitIdx];
+        std::wstring unitType = unit.isEngine ? L"Engine" : L"Wagon";
+
+        UnitHealthStatus health = GetUnitHealthOnDisk(unit, g_szBasePath);
+        bool isFixedInSession = false;
+        if (!activeConsistKey.empty())
+        {
+            auto it = g_SessionFixedUnitsPerConsist.find(activeConsistKey);
+            if (it != g_SessionFixedUnitsPerConsist.end())
+            {
+                isFixedInSession = (health == UnitHealthStatus::Healthy && it->second.count(unitIdx) > 0);
+            }
+        }
+
+        std::wstring unitStatus = L"Healthy";
+        if (health == UnitHealthStatus::MissingStock) unitStatus = L"Missing Stock";
+        else if (health == UnitHealthStatus::CorruptedStock) unitStatus = L"Corrupted Stock";
+        else if (health == UnitHealthStatus::MissingShape) unitStatus = L"Missing Shape";
+        else if (health == UnitHealthStatus::CorruptedShape) unitStatus = L"Corrupted Shape";
+        else if (isFixedInSession) unitStatus = L"Fixed";
+
+        std::wstring unitOrient = unit.isFlipped ? L"Flipped" : L"Normal";
+
+        // 6 columns across both Studio Grid & Classic View (0: No., 1: Name, 2: Type, 3: Status, 4: Orientation, 5: Folder)
+        g_EditorUnitList.SetCellText(r, 1, unit.uid);
+        g_EditorUnitList.SetCellText(r, 2, unitType);
+        g_EditorUnitList.SetCellText(r, 3, unitStatus);
+        g_EditorUnitList.SetCellText(r, 4, unitOrient);
+        g_EditorUnitList.SetCellText(r, 5, unit.parentDir);
+    }
+
+    UpdateConsistUnitsHeaderAndViews();
+    g_EditorUnitList.Invalidate();
+    UpdateUnitPreviewFromSelected();
+}
+
+void ApplyAllCustomColumnVisibilities()
+{
+    // 1. Consist Manager
+    bool visUnits = DatabaseManager::GetSettingInt(L"ColVis_Consist_Units", 1) != 0;
+    bool visStatus = DatabaseManager::GetSettingInt(L"ColVis_Consist_Status", 1) != 0;
+    bool visModified = DatabaseManager::GetSettingInt(L"ColVis_Consist_Modified", 1) != 0;
+
+    if (g_ConsistList.GetColumnCount() >= 4)
+    {
+        g_ConsistList.SetColumnHidden(1, !visUnits);
+        g_ConsistList.SetColumnHidden(2, !visStatus);
+        g_ConsistList.SetColumnHidden(3, !visModified);
+        g_ConsistList.AutoFitLastColumn();
+        InvalidateRect(g_ConsistList.GetHWND(), NULL, TRUE);
+        UpdateWindow(g_ConsistList.GetHWND());
+    }
+
+    // 2. Stock Library Decks (g_AssetList, g_AssetList2, g_AssetList3)
+    bool visStockType   = DatabaseManager::GetSettingInt(L"ColVis_Stock_Type", 1) != 0;
+    bool visStockFolder = DatabaseManager::GetSettingInt(L"ColVis_Stock_Folder", 1) != 0;
+    bool visStockStatus = DatabaseManager::GetSettingInt(L"ColVis_Stock_Status", 1) != 0;
+
+    auto ApplyStockDeckCols = [&](CustomListControl& list)
+    {
+        if (list.GetColumnCount() >= 4)
+        {
+            list.SetColumnHidden(1, !visStockType);
+            list.SetColumnHidden(2, !visStockFolder);
+            list.SetColumnHidden(3, !visStockStatus);
+            list.AutoFitLastColumn();
+            InvalidateRect(list.GetHWND(), NULL, TRUE);
+            UpdateWindow(list.GetHWND());
+        }
+    };
+    ApplyStockDeckCols(g_AssetList);
+    ApplyStockDeckCols(g_AssetList2);
+    ApplyStockDeckCols(g_AssetList3);
+
+    // 3. Sound Studio
+    bool visSoundFolder = DatabaseManager::GetSettingInt(L"ColVis_Sound_Folder", 1) != 0;
+    bool visSoundPath   = DatabaseManager::GetSettingInt(L"ColVis_Sound_Path", 1) != 0;
+    if (g_SoundList.GetColumnCount() >= 3)
+    {
+        g_SoundList.SetColumnHidden(1, !visSoundFolder);
+        g_SoundList.SetColumnHidden(2, !visSoundPath);
+        g_SoundList.AutoFitLastColumn();
+        InvalidateRect(g_SoundList.GetHWND(), NULL, TRUE);
+        UpdateWindow(g_SoundList.GetHWND());
+    }
+
+    // 4. Consist Units Editor
+    ConfigureEditorUnitListColumns(g_ConsistViewMode == ConsistWorkspaceViewMode::ClassicView);
+    RefreshEditorUnitList(true);
 }
 
 
@@ -6539,7 +6706,12 @@ static bool ExecuteConsistReplacement(HWND hWnd, ReplacementScope scope, const s
                     }
                 }
             }
+            std::wstring srcExt = src.isEngine ? L".eng" : L".wag";
+            std::wstring srcPath = BuildFullStockPath(g_szBasePath, src.parentDir, src.uid, srcExt);
+            StockSpecReader::ClearStockCacheForPath(srcPath);
+
             newSelection = selIndices;
+            UpdateConsistUnitRowsInPlace(selIndices);
         }
         else
         {
@@ -6567,6 +6739,10 @@ static bool ExecuteConsistReplacement(HWND hWnd, ReplacementScope scope, const s
                         else
                             g_SessionFixedUnitsPerConsist[activeConsistKey].erase(idx);
                     }
+                    std::wstring sExt = sourceUnits[i].isEngine ? L".eng" : L".wag";
+                    std::wstring sPath = BuildFullStockPath(g_szBasePath, sourceUnits[i].parentDir, sourceUnits[i].uid, sExt);
+                    StockSpecReader::ClearStockCacheForPath(sPath);
+
                     newSelection.push_back(idx);
                 }
             }
@@ -6586,9 +6762,13 @@ static bool ExecuteConsistReplacement(HWND hWnd, ReplacementScope scope, const s
                 {
                     newSelection.push_back(lastSelIdx + 1 + (int)k);
                 }
+                RefreshEditorUnitList();
+            }
+            else
+            {
+                UpdateConsistUnitRowsInPlace(newSelection);
             }
         }
-        RefreshEditorUnitList();
     }
     else if (scope == SCOPE_ALL_MATCHING)
     {
@@ -6608,6 +6788,10 @@ static bool ExecuteConsistReplacement(HWND hWnd, ReplacementScope scope, const s
         if (targetNormalizedNames.empty()) return false;
 
         const auto& src = sourceUnits[0];
+        std::wstring srcExt = src.isEngine ? L".eng" : L".wag";
+        std::wstring srcPath = BuildFullStockPath(g_szBasePath, src.parentDir, src.uid, srcExt);
+        StockSpecReader::ClearStockCacheForPath(srcPath);
+
         PushUndoState(L"Replace All with Same Name");
         for (size_t i = 0; i < g_LoadedConsistUnits.size(); ++i)
         {
@@ -6629,7 +6813,7 @@ static bool ExecuteConsistReplacement(HWND hWnd, ReplacementScope scope, const s
                 newSelection.push_back((int)i);
             }
         }
-        RefreshEditorUnitList();
+        UpdateConsistUnitRowsInPlace(newSelection);
     }
 
     if (!newSelection.empty())
@@ -10133,6 +10317,8 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
             bool bLogging = AppLogging::AppLogger::IsEnabled();
 
             std::vector<ContextMenuItem> aboutItems = {
+                ContextMenuItem::Action(10, L"\xE713", L"App Settings / Preferences..."),
+                ContextMenuItem::Separator(),
                 ContextMenuItem::Action(1, bLogging ? L"\xE73E" : L"\xE739", bLogging ? L"Diagnostic Logging (Enabled)" : L"Diagnostic Logging (Disabled)", bLogging ? L"Active" : L"Off"),
                 ContextMenuItem::Action(2, L"\xE8A5", L"Open Logs Folder (AppData\\Logs)"),
                 ContextMenuItem::Separator(),
@@ -10141,7 +10327,11 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
             };
 
             int cmd = ModernContextMenu::Show(hWnd, pt.x, pt.y, aboutItems, TRUE, 260);
-            if (cmd == 1)
+            if (cmd == 10)
+            {
+                ShowAppSettingsDialog(hWnd);
+            }
+            else if (cmd == 1)
             {
                 bool newState = !bLogging;
                 AppLogging::AppLogger::SetEnabled(newState);
@@ -12679,7 +12869,7 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
                         return 0;
                     }
                 }
-                else if (pCellClick->subItemIndex == (g_ConsistViewMode == ConsistWorkspaceViewMode::ClassicView ? 2 : 4)) // Orientation column (index 2 in Classic View, 4 in Studio Grid)
+                else if (pCellClick->subItemIndex == 4) // Orientation column (index 4 in both Studio Grid & Classic View)
                 {
                     int clickedRow = pCellClick->itemIndex;
                     if (clickedRow >= 0)

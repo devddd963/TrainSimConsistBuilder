@@ -1,6 +1,6 @@
 {
   "version": "9.3.6",
-  "build": 99306,
-  "changelog": "\nImprove Shape Reader.",
+  "build": 99309,
+  "changelog": "Fix: Corrupted Stock Issue, Minor UI Enhancements",
   "download_url": "https://github.com/devddd963/TrainSimConsistBuilder/releases/latest/download/TrainSimConsistBuilder.zip"
 }

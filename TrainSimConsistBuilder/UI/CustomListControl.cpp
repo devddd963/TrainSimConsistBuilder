@@ -175,6 +175,49 @@ int CustomListControl::GetColumnWidth(int colIndex) const
     return 0;
 }
 
+void CustomListControl::SetColumnHidden(int colIndex, bool bHidden)
+{
+    if (colIndex >= 0 && colIndex < (int)m_columns.size())
+    {
+        if (m_columns[colIndex].isHidden != bHidden)
+        {
+            m_columns[colIndex].isHidden = bHidden;
+            UpdateScrollbars();
+            AutoFitLastColumn();
+            Invalidate();
+            if (m_hWnd && IsWindow(m_hWnd))
+            {
+                UpdateWindow(m_hWnd);
+            }
+        }
+    }
+}
+
+bool CustomListControl::IsColumnHidden(int colIndex) const
+{
+    if (colIndex >= 0 && colIndex < (int)m_columns.size())
+        return m_columns[colIndex].isHidden;
+    return false;
+}
+
+void CustomListControl::SetColumnVisible(int colIndex, bool bVisible)
+{
+    SetColumnHidden(colIndex, !bVisible);
+}
+
+bool CustomListControl::IsColumnVisible(int colIndex) const
+{
+    return !IsColumnHidden(colIndex);
+}
+
+const std::wstring& CustomListControl::GetColumnTitle(int colIndex) const
+{
+    static const std::wstring s_empty = L"";
+    if (colIndex >= 0 && colIndex < (int)m_columns.size())
+        return m_columns[colIndex].title;
+    return s_empty;
+}
+
 int CustomListControl::GetPrimaryLeftSectionWidth() const
 {
     if (m_columns.empty()) return GetUsableWidth();
@@ -198,15 +241,21 @@ void CustomListControl::AutoFitPrimaryColumn()
         targetCol = 1;
     }
 
-    // Reset other columns to their defined defaultWidths
+    // Reset other visible columns to their defined defaultWidths
     for (size_t c = 0; c < m_columns.size(); ++c)
     {
+        if (m_columns[c].isHidden)
+        {
+            m_columns[c].width = 0;
+            continue;
+        }
         if (c != targetCol) m_columns[c].width = m_columns[c].defaultWidth;
     }
 
     int totalOther = 0;
     for (size_t c = 0; c < m_columns.size(); ++c)
     {
+        if (m_columns[c].isHidden) continue;
         if (c != targetCol) totalOther += m_columns[c].width;
     }
 
@@ -216,7 +265,7 @@ void CustomListControl::AutoFitPrimaryColumn()
     int newPrimaryW = avail - totalOther;
     if (newPrimaryW < minPrimary) newPrimaryW = minPrimary;
 
-    if (m_columns[targetCol].width != newPrimaryW)
+    if (!m_columns[targetCol].isHidden && m_columns[targetCol].width != newPrimaryW)
     {
         m_columns[targetCol].width = newPrimaryW;
     }
@@ -229,25 +278,46 @@ void CustomListControl::AutoFitLastColumn()
         AutoFitPrimaryColumn();
         return;
     }
-    if (!m_bAutoFitLastColumn || m_columns.size() <= 1 || m_isResizing || !m_hWnd) return;
+    if (!m_bAutoFitLastColumn || m_columns.empty() || m_isResizing || !m_hWnd) return;
 
     RECT rcClient;
     GetClientRect(m_hWnd, &rcClient);
     int fullW = rcClient.right;
     if (fullW <= 0) return;
 
-    size_t lastCol = m_columns.size() - 1;
-
-    // Reset earlier columns to their defined defaultWidths
-    for (size_t c = 0; c < lastCol; ++c)
+    // Find the last visible column
+    int lastCol = -1;
+    for (int i = (int)m_columns.size() - 1; i >= 0; --i)
     {
-        m_columns[c].width = m_columns[c].defaultWidth;
+        if (!m_columns[i].isHidden)
+        {
+            lastCol = i;
+            break;
+        }
+    }
+
+    if (lastCol < 0) return; // All columns hidden
+
+    // Reset earlier columns to their defined defaultWidths (or 0 if hidden)
+    for (int c = 0; c < lastCol; ++c)
+    {
+        if (m_columns[c].isHidden)
+        {
+            m_columns[c].width = 0;
+        }
+        else
+        {
+            m_columns[c].width = m_columns[c].defaultWidth;
+        }
     }
 
     int sumEarlier = 0;
-    for (size_t c = 0; c < lastCol; ++c)
+    for (int c = 0; c < lastCol; ++c)
     {
-        sumEarlier += m_columns[c].width;
+        if (!m_columns[c].isHidden)
+        {
+            sumEarlier += m_columns[c].width;
+        }
     }
 
     int avail = fullW - GetGutterWidth();
@@ -639,11 +709,13 @@ bool CustomListControl::GetCellRect(int itemIndex, int subItemIndex, RECT& rcCel
 {
     if (itemIndex < 0 || itemIndex >= GetItemCount()) return false;
     if (subItemIndex < 0 || subItemIndex >= (int)m_columns.size()) return false;
+    if (m_columns[subItemIndex].isHidden) return false;
 
     int yTop = m_headerHeight + (itemIndex - m_scrollY) * m_rowHeight;
     int xAccum = GetGutterWidth() - m_scrollX;
     for (int c = 0; c < subItemIndex; ++c)
     {
+        if (m_columns[c].isHidden) continue;
         xAccum += m_columns[c].width;
     }
     rcCell.left = xAccum;
@@ -681,7 +753,10 @@ void CustomListControl::LayoutScrollbars()
 
     // Determine which scrollbars should be visible
     int totalColsWidth = 0;
-    for (const auto& col : m_columns) totalColsWidth += col.width;
+    for (const auto& col : m_columns)
+    {
+        if (!col.isHidden) totalColsWidth += col.width;
+    }
 
     int itemCount = GetItemCount();
     int innerH    = clientAreaH - H_SCROLLBAR_HEIGHT;  // height above bottom tray
@@ -731,7 +806,10 @@ void CustomListControl::UpdateScrollbars()
     int itemCount = GetItemCount();
 
     int totalColsWidth = 0;
-    for (const auto& col : m_columns) totalColsWidth += col.width;
+    for (const auto& col : m_columns)
+    {
+        if (!col.isHidden) totalColsWidth += col.width;
+    }
 
     // --- Vertical scrollbar ---
     m_vScroll.SetRange(0, itemCount > 0 ? itemCount - 1 : 0, visRows);
@@ -924,6 +1002,7 @@ LRESULT CustomListControl::HandleMessage(UINT uMsg, WPARAM wParam, LPARAM lParam
             int xAccumDiv = GetGutterWidth() - m_scrollX;
             for (size_t c = 0; c < m_columns.size() - 1; ++c)
             {
+                if (m_columns[c].isHidden) continue;
                 xAccumDiv += m_columns[c].width;
                 if (xAccumDiv > GetGutterWidth() && xAccumDiv < listW)
                 {
@@ -990,6 +1069,7 @@ LRESULT CustomListControl::HandleMessage(UINT uMsg, WPARAM wParam, LPARAM lParam
             int xAccum = GetGutterWidth() - m_scrollX;
             for (size_t c = 0; c < m_columns.size(); ++c)
             {
+                if (m_columns[c].isHidden) continue;
                 int colWidth = m_columns[c].width;
                 RECT rcCell  = { xAccum, yTop, xAccum + colWidth, yTop + m_rowHeight };
 
@@ -1265,11 +1345,20 @@ LRESULT CustomListControl::HandleMessage(UINT uMsg, WPARAM wParam, LPARAM lParam
         SetTextColor(hMemDC, CustomUITheme::TextPrimary);
         int xAccumH = GetGutterWidth() - m_scrollX;
         int headerRightLimit = width;
+
+        // Find last visible column index
+        int lastVisCol = -1;
+        for (int i = (int)m_columns.size() - 1; i >= 0; --i)
+        {
+            if (!m_columns[i].isHidden) { lastVisCol = i; break; }
+        }
+
         for (size_t c = 0; c < m_columns.size(); ++c)
         {
+            if (m_columns[c].isHidden) continue;
             int colWidth = m_columns[c].width;
             RECT rcCell  = { xAccumH, 0, xAccumH + colWidth, m_headerHeight };
-            if (c == m_columns.size() - 1 && m_bAutoFitLastColumn && rcCell.right < headerRightLimit)
+            if ((int)c == lastVisCol && m_bAutoFitLastColumn && rcCell.right < headerRightLimit)
             {
                 rcCell.right = headerRightLimit;
             }
@@ -1436,6 +1525,7 @@ LRESULT CustomListControl::HandleMessage(UINT uMsg, WPARAM wParam, LPARAM lParam
         int xAccumHDiv = GetGutterWidth() - m_scrollX;
         for (size_t c = 0; c < m_columns.size() - 1; ++c)
         {
+            if (m_columns[c].isHidden) continue;
             xAccumHDiv += m_columns[c].width;
             if (xAccumHDiv > GetGutterWidth() && xAccumHDiv < width)
             {
@@ -1803,6 +1893,7 @@ LRESULT CustomListControl::HandleMessage(UINT uMsg, WPARAM wParam, LPARAM lParam
         {
             for (size_t c = 0; c < m_columns.size() - 1; ++c)
             {
+                if (m_columns[c].isHidden) continue;
                 xAccum += m_columns[c].width;
                 if (abs(pt.x - xAccum) <= 2) { nearBoundary = true; break; }
             }
@@ -1878,6 +1969,7 @@ LRESULT CustomListControl::HandleMessage(UINT uMsg, WPARAM wParam, LPARAM lParam
             {
                 for (size_t c = 0; c < m_columns.size() - 1; ++c)
                 {
+                    if (m_columns[c].isHidden) continue;
                     xAccum += m_columns[c].width;
                     if (abs(x - xAccum) <= 2 && x >= GetGutterWidth())
                     {
@@ -1898,11 +1990,19 @@ LRESULT CustomListControl::HandleMessage(UINT uMsg, WPARAM wParam, LPARAM lParam
             int cw = rcClient.right;
             int rightLimit = cw;
 
+            // Find last visible column index
+            int lastVisCol = -1;
+            for (int i = (int)m_columns.size() - 1; i >= 0; --i)
+            {
+                if (!m_columns[i].isHidden) { lastVisCol = i; break; }
+            }
+
             for (size_t c = 0; c < m_columns.size(); ++c)
             {
+                if (m_columns[c].isHidden) continue;
                 int colWidth = m_columns[c].width;
                 int nextX = xPos + colWidth;
-                if (c == m_columns.size() - 1 && m_bAutoFitLastColumn && nextX < rightLimit)
+                if ((int)c == lastVisCol && m_bAutoFitLastColumn && nextX < rightLimit)
                 {
                     nextX = rightLimit;
                 }
@@ -1927,7 +2027,10 @@ LRESULT CustomListControl::HandleMessage(UINT uMsg, WPARAM wParam, LPARAM lParam
             bool bShift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
 
             int totalColsWidth = 0;
-            for (const auto& col : m_columns) totalColsWidth += col.width;
+            for (const auto& col : m_columns)
+            {
+                if (!col.isHidden) totalColsWidth += col.width;
+            }
             int rightOfCols = GetGutterWidth() - m_scrollX + totalColsWidth;
             int nameRightX = GetGutterWidth() - m_scrollX + GetPrimaryLeftSectionWidth();
 
@@ -1947,6 +2050,7 @@ LRESULT CustomListControl::HandleMessage(UINT uMsg, WPARAM wParam, LPARAM lParam
                 int clickedCol = -1;
                 for (size_t c = 0; c < m_columns.size(); ++c)
                 {
+                    if (m_columns[c].isHidden) continue;
                     int colWidth = m_columns[c].width;
                     int nextX = xPos + colWidth;
                     if (x >= xPos && x < nextX)
@@ -2427,6 +2531,7 @@ LRESULT CustomListControl::HandleMessage(UINT uMsg, WPARAM wParam, LPARAM lParam
                 {
                     for (size_t c = 0; c < m_columns.size() - 1; ++c)
                     {
+                        if (m_columns[c].isHidden) continue;
                         xAccum += m_columns[c].width;
                         if (abs(x - xAccum) <= 2 && x >= GetGutterWidth()) { nearBoundary = true; break; }
                     }
@@ -2438,11 +2543,18 @@ LRESULT CustomListControl::HandleMessage(UINT uMsg, WPARAM wParam, LPARAM lParam
                     RECT rcC; GetClientRect(m_hWnd, &rcC);
                     int rightLimit = rcC.right;
 
+                    int lastVisCol = -1;
+                    for (int i = (int)m_columns.size() - 1; i >= 0; --i)
+                    {
+                        if (!m_columns[i].isHidden) { lastVisCol = i; break; }
+                    }
+
                     for (size_t c = 0; c < m_columns.size(); ++c)
                     {
+                        if (m_columns[c].isHidden) continue;
                         int colWidth = m_columns[c].width;
                         int nextX = xPos + colWidth;
-                        if (c == m_columns.size() - 1 && m_bAutoFitLastColumn && nextX < rightLimit)
+                        if ((int)c == lastVisCol && m_bAutoFitLastColumn && nextX < rightLimit)
                         {
                             nextX = rightLimit;
                         }
@@ -2473,6 +2585,7 @@ LRESULT CustomListControl::HandleMessage(UINT uMsg, WPARAM wParam, LPARAM lParam
                     m_hoveredCol = -1;
                     for (size_t c = 0; c < m_columns.size(); ++c)
                     {
+                        if (m_columns[c].isHidden) continue;
                         int colWidth = m_columns[c].width;
                         int nextX = xPos + colWidth;
                         if (x >= xPos && x < nextX && x >= GetGutterWidth())
@@ -2836,11 +2949,18 @@ LRESULT CustomListControl::HandleMessage(UINT uMsg, WPARAM wParam, LPARAM lParam
             int rightLimit = cw;
             if (y <= m_headerHeight)
             {
+                int lastVisCol = -1;
+                for (int i = (int)m_columns.size() - 1; i >= 0; --i)
+                {
+                    if (!m_columns[i].isHidden) { lastVisCol = i; break; }
+                }
+
                 for (size_t c = 0; c < m_columns.size(); ++c)
                 {
+                    if (m_columns[c].isHidden) continue;
                     int colWidth = m_columns[c].width;
                     int nextX = xPos + colWidth;
-                    if (c == m_columns.size() - 1 && m_bAutoFitLastColumn && nextX < rightLimit)
+                    if ((int)c == lastVisCol && m_bAutoFitLastColumn && nextX < rightLimit)
                     {
                         nextX = rightLimit;
                     }

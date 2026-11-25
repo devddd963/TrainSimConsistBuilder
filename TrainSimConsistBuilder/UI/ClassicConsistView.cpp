@@ -294,6 +294,12 @@ static LRESULT CALLBACK ClassicConsistViewProc(HWND hWnd, UINT uMsg, WPARAM wPar
         pState->hWnd = hWnd;
         pState->hParent = pcs->hwndParent;
         pState->hInstance = pcs->hInstance;
+        int savedListW = DatabaseManager::GetSettingInt(L"ClassicView_ListWidth", 0);
+        if (savedListW >= 320)
+        {
+            pState->listWidth = savedListW;
+            pState->hasUserDraggedSplitter = true;
+        }
         SetPropW(hWnd, CLASSIC_VIEW_PROP, (HANDLE)pState);
 
         // Create standard fluent fonts
@@ -479,25 +485,26 @@ static LRESULT CALLBACK ClassicConsistViewProc(HWND hWnd, UINT uMsg, WPARAM wPar
         int h = HIWORD(lParam);
         if (w <= 0 || h <= 0) return 0;
 
-        // Splitter bounds clamp
+        // Splitter bounds clamp (use local effectiveListW so temporary startup WM_SIZE doesn't overwrite saved listWidth)
         int minListW = 320;
         int minRightW = 250;
         int maxListW = (w > (minListW + minRightW)) ? (w - minRightW) : minListW;
-        if (pState->listWidth < minListW) pState->listWidth = minListW;
-        if (pState->listWidth > maxListW) pState->listWidth = maxListW;
+        int effectiveListW = pState->listWidth;
+        if (effectiveListW < minListW) effectiveListW = minListW;
+        if (effectiveListW > maxListW) effectiveListW = maxListW;
 
         // Middle list panel (framed card on the left)
-        pState->rcListPanel = { 0, 0, pState->listWidth, h };
-        pState->rcListHeader = { 0, 0, pState->listWidth, 38 };
-        pState->rcListBody = { 0, 38, pState->listWidth, h };
+        pState->rcListPanel = { 0, 0, effectiveListW, h };
+        pState->rcListHeader = { 0, 0, effectiveListW, 38 };
+        pState->rcListBody = { 0, 38, effectiveListW, h };
 
         // Header Delete Button next to unit count badge
         pState->rcBtnDelete = { 168, 7, 240, 31 };
 
         // Position search box at top of list header inside sleek dark container with guaranteed spacing
-        int searchW = (std::min)(140, pState->listWidth - 264);
+        int searchW = (std::min)(140, effectiveListW - 264);
         if (searchW < 60) searchW = 60;
-        int searchX = pState->listWidth - searchW - 12;
+        int searchX = effectiveListW - searchW - 12;
         if (searchX < 248) searchX = 248;
         if (pState->hSearchEdit)
         {
@@ -505,10 +512,10 @@ static LRESULT CALLBACK ClassicConsistViewProc(HWND hWnd, UINT uMsg, WPARAM wPar
         }
 
         // Splitter (8px width matching TSCBSplitter standard)
-        pState->rcSplitter = { pState->listWidth, 0, pState->listWidth + 8, h };
+        pState->rcSplitter = { effectiveListW, 0, effectiveListW + 8, h };
 
         // Right column
-        int rightX = pState->listWidth + 8;
+        int rightX = effectiveListW + 8;
         int rightW = w - rightX;
         pState->rcRightPanel = { rightX, 0, w, h };
 
@@ -1193,6 +1200,7 @@ static LRESULT CALLBACK ClassicConsistViewProc(HWND hWnd, UINT uMsg, WPARAM wPar
         if (pState->isDraggingSplitter)
         {
             pState->isDraggingSplitter = false;
+            DatabaseManager::SetSettingInt(L"ClassicView_ListWidth", pState->listWidth);
             SendMessageW(pState->hParent, WM_CLASSIC_SPLITTER_RESIZED, 0, 0);
             InvalidateRect(hWnd, NULL, FALSE);
             return 0;

@@ -2791,13 +2791,11 @@ void ShapeReader::ClassifySubMeshMaterial(
     );
 
     if (isExplicitAlphaTestShader) {
-        if (hasSmoothAlpha) {
-            sm.isTransparent = true;
-            sm.isAlphaTest = false; // Pass 3: Smooth Glass Blend (Read-Only Depth, soft window glass)
-        } else {
-            sm.isTransparent = true;
-            sm.isAlphaTest = true;  // Pass 2: AlphaTest Cutout (Writes Depth, Discards alpha < cutoff)
-        }
+        // Open Rails Specification: BlendATexDiff / AlphATexDiff / Cutout shaders
+        // ALWAYS render in Pass 2 (AlphaTest Cutout with Z-Write ENABLED) so solid
+        // body panels properly occlude interior geometry even when 8-bit alpha is present.
+        sm.isTransparent = true;
+        sm.isAlphaTest = true;  // Pass 2: AlphaTest Cutout (Writes Depth, Discards alpha < cutoff)
         return;
     }
 

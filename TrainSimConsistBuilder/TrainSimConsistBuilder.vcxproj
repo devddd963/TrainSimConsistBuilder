@@ -204,6 +204,7 @@
     <ClInclude Include="UI\BatchConsistGenerationWizardDlg.h" />
     <ClInclude Include="SRC\PoolManager.h" />
     <ClInclude Include="SRC\BatchConsistGenerator.h" />
+    <ClInclude Include="UI\AppSettingsWindow.h" />
     <ClInclude Include="UI\PoolManagerDlg.h" />
     <ClInclude Include="UI\BatchConsistGeneratorDlg.h" />
     <ClInclude Include="UI\SetConsistParametersDlg.h" />
@@ -217,6 +218,7 @@
     <ClInclude Include="SRC\StockSpecReader.h" />
     <ClInclude Include="SRC\AppLogging.h" />
     <ClInclude Include="UI\StockInfoDlg.h" />
+    <ClInclude Include="UI\ModernWindowDialogue.h" />
     <ClInclude Include="UI\3D-VisualStudio.h" />
     <ClInclude Include="UI\UnitPreviewCard.h" />
     <ClInclude Include="UI\CustomDropDownMenu.h" />
@@ -270,6 +272,7 @@
     <ClCompile Include="UI\BatchConsistGenerationWizardDlg.cpp" />
     <ClCompile Include="SRC\PoolManager.cpp" />
     <ClCompile Include="SRC\BatchConsistGenerator.cpp" />
+    <ClCompile Include="UI\AppSettingsWindow.cpp" />
     <ClCompile Include="UI\PoolManagerDlg.cpp" />
     <ClCompile Include="UI\BatchConsistGeneratorDlg.cpp" />
     <ClCompile Include="UI\SetConsistParametersDlg.cpp" />
@@ -282,6 +285,7 @@
     <ClCompile Include="SRC\Updater.cpp" />
     <ClCompile Include="SRC\StockSpecReader.cpp" />
     <ClCompile Include="UI\StockInfoDlg.cpp" />
+    <ClCompile Include="UI\ModernWindowDialogue.cpp" />
     <ClCompile Include="UI\3D-VisualStudio.cpp" />
     <ClCompile Include="UI\CustomDropDownMenu.cpp" />
     <ClCompile Include="SRC\TextureLoader.cpp" />

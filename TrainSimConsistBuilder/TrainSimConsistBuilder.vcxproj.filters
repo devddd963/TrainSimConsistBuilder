@@ -215,6 +215,9 @@
     <ClCompile Include="UI\BatchConsistGeneratorDlg.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
+    <ClCompile Include="UI\AppSettingsWindow.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
     <ClCompile Include="UI\PoolManagerDlg.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>

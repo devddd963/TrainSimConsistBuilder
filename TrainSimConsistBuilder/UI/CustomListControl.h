@@ -21,6 +21,7 @@ struct CustomColumn {
     int width;
     int align; // 0 = Left, 1 = Center, 2 = Right
     int defaultWidth;
+    bool isHidden = false; // When true, column is completely skipped during visual rendering and hit tests
 };
 #define NM_CELLCLICK (NM_FIRST - 50)
 #define NM_RCELLCLICK (NM_FIRST - 51)
@@ -162,6 +163,12 @@ public:
     void SetSortState(int colIndex, bool ascending) { m_sortColIndex = colIndex; m_sortAscending = ascending; }
     void SetColumnWidth(int colIndex, int width);
     int GetColumnWidth(int colIndex) const;
+    void SetColumnVisible(int colIndex, bool bVisible);
+    bool IsColumnVisible(int colIndex) const;
+    void SetColumnHidden(int colIndex, bool bHidden);
+    bool IsColumnHidden(int colIndex) const;
+    int GetColumnCount() const { return (int)m_columns.size(); }
+    const std::wstring& GetColumnTitle(int colIndex) const;
 
     // Filtering APIs
     const std::vector<std::wstring>& GetActiveFilters(int colIndex) const;

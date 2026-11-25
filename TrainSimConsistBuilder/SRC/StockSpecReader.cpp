@@ -33,32 +33,44 @@ namespace StockSpecReader
     // =========================================================================
     // String & Unicode Helpers
     // =========================================================================
-    static std::string ReadFileRawBytes(const std::wstring& filePath)
+    static std::string ReadFileRawBytesFromHandle(HANDLE hFile)
     {
-        HANDLE hFile = CreateFileW(filePath.c_str(), GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
-        if (hFile == INVALID_HANDLE_VALUE) return "";
+        if (hFile == INVALID_HANDLE_VALUE || hFile == NULL) return "";
 
         DWORD fileSize = GetFileSize(hFile, NULL);
         if (fileSize == 0 || fileSize == INVALID_FILE_SIZE)
         {
-            CloseHandle(hFile);
             return "";
         }
+
+        // Set file pointer to beginning
+        SetFilePointer(hFile, 0, NULL, FILE_BEGIN);
 
         std::vector<char> buffer(fileSize);
         DWORD bytesRead = 0;
         if (!ReadFile(hFile, buffer.data(), fileSize, &bytesRead, NULL))
         {
-            CloseHandle(hFile);
             return "";
         }
-        CloseHandle(hFile);
 
         if (bytesRead >= 2 && (unsigned char)buffer[0] == 0xFF && (unsigned char)buffer[1] == 0xFE)
         {
-            // UTF-16LE
+            // UTF-16LE with BOM
             int wlen = (bytesRead - 2) / 2;
             const wchar_t* pwc = (const wchar_t*)(buffer.data() + 2);
+            int utf8Len = WideCharToMultiByte(CP_UTF8, 0, pwc, wlen, NULL, 0, NULL, NULL);
+            if (utf8Len > 0)
+            {
+                std::string utf8Str(utf8Len, '\0');
+                WideCharToMultiByte(CP_UTF8, 0, pwc, wlen, &utf8Str[0], utf8Len, NULL, NULL);
+                return utf8Str;
+            }
+        }
+        else if (bytesRead >= 4 && (buffer[1] == 0 && buffer[3] == 0))
+        {
+            // Heuristic UTF-16LE without BOM (e.g. MSTS files created by third-party editors)
+            int wlen = bytesRead / 2;
+            const wchar_t* pwc = (const wchar_t*)buffer.data();
             int utf8Len = WideCharToMultiByte(CP_UTF8, 0, pwc, wlen, NULL, 0, NULL, NULL);
             if (utf8Len > 0)
             {
@@ -74,6 +86,16 @@ namespace StockSpecReader
         }
 
         return std::string(buffer.data(), bytesRead);
+    }
+
+    static std::string ReadFileRawBytes(const std::wstring& filePath)
+    {
+        HANDLE hFile = CreateFileW(filePath.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (hFile == INVALID_HANDLE_VALUE) return "";
+
+        std::string result = ReadFileRawBytesFromHandle(hFile);
+        CloseHandle(hFile);
+        return result;
     }
 
     static std::wstring ToWide(const std::string& str)
@@ -127,12 +149,13 @@ namespace StockSpecReader
 
         if (ext == L".wag")
         {
-            return hasWagon;
+            // Allow wagon block, or simisa header / include fallback
+            return hasWagon || (lower.find("simisa") != std::string::npos);
         }
         else if (ext == L".eng")
         {
             // Valid .eng files usually have both wagon(...) and engine(...), or at least one of them
-            return (hasEngine || hasWagon);
+            return (hasEngine || hasWagon || lower.find("simisa") != std::string::npos);
         }
 
         // Default fallback for any other stock spec files (.inc etc)
@@ -151,10 +174,11 @@ namespace StockSpecReader
             if (s_validStockCache.count(lowerPath) > 0) return false;
         }
 
+        // Use shared read & write to prevent lock collisions with concurrent readers/viewers
         HANDLE hFile = CreateFileW(
             stockFilePath.c_str(),
             GENERIC_READ,
-            FILE_SHARE_READ,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
             NULL,
             OPEN_EXISTING,
             FILE_FLAG_SEQUENTIAL_SCAN,
@@ -162,7 +186,8 @@ namespace StockSpecReader
         );
         if (hFile == INVALID_HANDLE_VALUE)
         {
-            return false; // Not corrupted, simply not found on disk (caller handles MissingStock)
+            // Not corrupted, simply not accessible/missing (caller handles MissingStock)
+            return false;
         }
 
         LARGE_INTEGER liSize;
@@ -172,7 +197,7 @@ namespace StockSpecReader
             return false;
         }
 
-        // A file is only corrupted if it is completely empty (0 bytes) or unreadable
+        // A file is only corrupted if it is completely empty (0 bytes)
         if (liSize.QuadPart <= 0)
         {
             CloseHandle(hFile);
@@ -180,16 +205,15 @@ namespace StockSpecReader
             s_corruptedStockCache.insert(lowerPath);
             return true;
         }
+
+        // Read raw content safely directly from the already-opened handle (no double-open race condition)
+        std::string rawData = ReadFileRawBytesFromHandle(hFile);
         CloseHandle(hFile);
 
-        // Read raw content safely
-        std::string rawData = ReadFileRawBytes(stockFilePath);
-        if (rawData.empty() && liSize.QuadPart > 0)
+        if (rawData.empty())
         {
-            // Could not read bytes from non-empty file -> corrupted disk sector / access fault
-            std::lock_guard<std::mutex> lock(s_stockCacheMutex);
-            s_corruptedStockCache.insert(lowerPath);
-            return true;
+            // Transient read/lock contention - do NOT poison corrupted cache
+            return false;
         }
 
         // Extract extension
