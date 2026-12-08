@@ -770,8 +770,22 @@ static int ShowModernMessageBoxImpl(HWND hWndParent, LPCWSTR lpText, LPCWSTR lpC
         int textAreaH = textCtrlBottom - textCtrlTop;
         if (textAreaH < 40) textAreaH = 40;
 
+        std::wstring editText;
+        editText.reserve(state.text.size() + 32);
+        for (size_t i = 0; i < state.text.size(); ++i)
+        {
+            if (state.text[i] == L'\n' && (i == 0 || state.text[i - 1] != L'\r'))
+            {
+                editText += L"\r\n";
+            }
+            else
+            {
+                editText += state.text[i];
+            }
+        }
+
         state.hTextCtrl = CreateWindowExW(
-            0, L"EDIT", state.text.c_str(),
+            0, L"EDIT", editText.c_str(),
             WS_CHILD | WS_VISIBLE | WS_VSCROLL | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL,
             24, textCtrlTop, dlgWidth - 48, textAreaH,
             hMsgBox, NULL, hInst, NULL
