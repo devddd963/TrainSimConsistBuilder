@@ -46,6 +46,8 @@ namespace PoolManager
     struct PoolPreset {
         std::wstring presetName;                   // e.g. "LHB 22-Coach Rajdhani", "BOXN Freight"
         std::vector<ConsistPool> pools;            // Ordered list of pools
+        double maxSpeedKmph = 163.103;             // Default speed limit (km/h)
+        double performance = 1.0;                  // Default performance factor
     };
 
     // Cache File Management (AppData\PoolPreset.dat)

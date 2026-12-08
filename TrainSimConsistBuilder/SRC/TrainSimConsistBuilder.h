@@ -70,6 +70,8 @@
 #define IDC_PANE_CAT_BTN_2     1041
 #define IDC_SOUNDLIST          1042
 #define IDC_SOUND_SEARCH       1043
+#define IDC_ED_UNIT_SEARCH     1044
+#define IDC_CONSIST_SEARCH     1045
 
 
 extern HINSTANCE hInst;

@@ -1,4 +1,5 @@
 #include "NavToolbar.h"
+#include "ModernEditControl.h"
 #include "CustomScrollBar.h"
 #include "CustomDropDownMenu.h"
 #include <uxtheme.h>
@@ -711,6 +712,7 @@ static LRESULT CALLBACK NavToolbarProc(HWND hWnd, UINT uMsg, WPARAM wParam, LPAR
             156, 8, 400, 26, hWnd, (HMENU)IDC_NAV_EDIT_ADDR, hInst, NULL);
 
         SetWindowSubclass(pState->hEditAddr, NavEditSubclass, IDC_NAV_EDIT_ADDR, 0);
+        ModernEdit_AttachTextHotkeys(pState->hEditAddr);
         if (pState->hFontMain) SendMessage(pState->hEditAddr, WM_SETFONT, (WPARAM)pState->hFontMain, MAKELPARAM(FALSE, 0));
         SendMessage(pState->hEditAddr, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, MAKELPARAM(2, 2));
         SendMessageW(pState->hEditAddr, EM_SETCUEBANNER, TRUE, (LPARAM)pState->szAddressPlaceholder);
@@ -721,6 +723,7 @@ static LRESULT CALLBACK NavToolbarProc(HWND hWnd, UINT uMsg, WPARAM wParam, LPAR
             600, 8, 190, 26, hWnd, (HMENU)IDC_NAV_EDIT_SEARCH, hInst, NULL);
 
         SetWindowSubclass(pState->hEditSearch, NavEditSubclass, IDC_NAV_EDIT_SEARCH, 0);
+        ModernEdit_AttachTextHotkeys(pState->hEditSearch);
         if (pState->hFontMain) SendMessage(pState->hEditSearch, WM_SETFONT, (WPARAM)pState->hFontMain, MAKELPARAM(FALSE, 0));
         SendMessage(pState->hEditSearch, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, MAKELPARAM(2, 2));
         SendMessageW(pState->hEditSearch, EM_SETCUEBANNER, TRUE, (LPARAM)pState->szSearchPlaceholder);

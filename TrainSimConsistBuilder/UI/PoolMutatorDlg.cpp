@@ -3182,7 +3182,7 @@ namespace
 
             // Category Level 0 Group Header
 
-            items.push_back(DropDownItem::GroupHeader(cat, L"\xE8B7", (int)cfgIndices.size(), false, (int)(10000 + catIdx), catAll, catIndeterminate, std::to_wstring(cfgIndices.size()) + L" Blueprints", L"", 0));
+            items.push_back(DropDownItem::GroupHeader(cat, L"\xE8B7", (int)cfgIndices.size(), true, (int)(10000 + catIdx), catAll, catIndeterminate, std::to_wstring(cfgIndices.size()) + L" Blueprints", L"", 0));
 
 
 
@@ -3228,7 +3228,7 @@ namespace
 
                 // Blueprint Level 1 Group Header
 
-                DropDownItem bpHdr = DropDownItem::GroupHeader(cfg.name, L"\xE7C0", bpPoolCount, false, (int)(20000 + cIdx), bpAll, bpIndet, bpSecText, cat, 1);
+                DropDownItem bpHdr = DropDownItem::GroupHeader(cfg.name, L"\xE7C0", bpPoolCount, true, (int)(20000 + cIdx), bpAll, bpIndet, bpSecText, cat, 1);
 
                 bpHdr.group = bpGroupKey;
 
@@ -3726,7 +3726,7 @@ namespace
 
             // Category Level 0 Group Header
 
-            items.push_back(DropDownItem::GroupHeader(cat, L"\xE8B7", (int)cfgIndices.size(), false, (int)(10000 + catIdx), catAll, catIndeterminate, std::to_wstring(cfgIndices.size()) + L" Train Configs", L"", 0));
+            items.push_back(DropDownItem::GroupHeader(cat, L"\xE8B7", (int)cfgIndices.size(), true, (int)(10000 + catIdx), catAll, catIndeterminate, std::to_wstring(cfgIndices.size()) + L" Train Configs", L"", 0));
 
 
 
@@ -3772,7 +3772,7 @@ namespace
 
                 // Blueprint Level 1 Group Header
 
-                DropDownItem bpHdr = DropDownItem::GroupHeader(cfg.name, L"\xE7C0", bpPoolCount, false, (int)(20000 + cIdx), bpAll, bpIndet, bpSecText, cat, 1);
+                DropDownItem bpHdr = DropDownItem::GroupHeader(cfg.name, L"\xE7C0", bpPoolCount, true, (int)(20000 + cIdx), bpAll, bpIndet, bpSecText, cat, 1);
 
                 bpHdr.group = bpGroupKey;
 
@@ -4236,7 +4236,7 @@ namespace
 
 
 
-                items.push_back(DropDownItem::GroupHeader(leafName, L"\xE8B7", totalInBranch, false, 0, false, false, std::to_wstring(totalInBranch) + L" Blueprints", parentGroup, indent, folder));
+                items.push_back(DropDownItem::GroupHeader(leafName, L"\xE8B7", totalInBranch, true, 0, false, false, std::to_wstring(totalInBranch) + L" Blueprints", parentGroup, indent, folder));
 
 
 

@@ -3,6 +3,7 @@
 #endif
 
 #include "CustomDropDownMenu.h"
+#include "CustomScrollBar.h"
 #include "UITheme.h"
 #include <windowsx.h>
 #include <dwmapi.h>
@@ -44,9 +45,7 @@ namespace
         int maxVisibleItems = 10;
         int contentHeight = 0;
         int viewportHeight = 0;
-        bool isDraggingScroll = false;
-        int dragStartY = 0;
-        int dragStartOffset = 0;
+        CustomScrollBar m_vScroll;
 
         // Callbacks
         std::function<void(const std::vector<DropDownItem>&)> onItemToggled = nullptr;
@@ -175,6 +174,8 @@ namespace
         pState->viewportHeight = 12 + visibleItems * pState->itemHeight;
         int maxOffset = (std::max)(0, pState->contentHeight - pState->viewportHeight);
         pState->scrollOffset = (std::max)(0, (std::min)(maxOffset, pState->scrollOffset));
+        pState->m_vScroll.SetRange(0, (std::max)(0, pState->contentHeight - 1), pState->viewportHeight);
+        pState->m_vScroll.SetPos(pState->scrollOffset);
 
         if (!hWnd) hWnd = pState->hWnd;
         if (hWnd && IsWindow(hWnd))
@@ -220,6 +221,10 @@ namespace
 
             maxOffset = (std::max)(0, pState->contentHeight - pState->viewportHeight);
             pState->scrollOffset = (std::max)(0, (std::min)(maxOffset, pState->scrollOffset));
+            pState->m_vScroll.SetRange(0, (std::max)(0, pState->contentHeight - 1), pState->viewportHeight);
+            pState->m_vScroll.SetPos(pState->scrollOffset);
+        pState->m_vScroll.SetRange(0, (std::max)(0, pState->contentHeight - 1), pState->viewportHeight);
+        pState->m_vScroll.SetPos(pState->scrollOffset);
 
             SetWindowPos(hWnd, HWND_TOPMOST, x, y, curW, newH, SWP_NOACTIVATE | SWP_NOOWNERZORDER);
         }
@@ -285,7 +290,23 @@ namespace
             pState = (DropDownInternalState*)cs->lpCreateParams;
             SetWindowLongPtrW(hWnd, GWLP_USERDATA, (LONG_PTR)pState);
             pState->hWnd = hWnd;
+            pState->m_vScroll.SetOrientation(ScrollBarOrientation::Vertical);
+            pState->m_vScroll.SetGutterColor(RGB(38, 38, 42));
             return TRUE;
+        }
+
+        case WM_TIMER:
+        {
+            if (pState && wParam == CustomScrollBar::TIMER_ANIM_ID)
+            {
+                if (pState->m_vScroll.OnTimer(hWnd))
+                {
+                    pState->scrollOffset = pState->m_vScroll.GetPos();
+                    InvalidateRect(hWnd, NULL, FALSE);
+                }
+                return 0;
+            }
+            break;
         }
 
         case WM_ERASEBKGND:
@@ -526,21 +547,14 @@ namespace
             SelectClipRgn(hMemDC, NULL);
             DeleteObject(hRgnClip);
 
-            // Draw Scrollbar if needed
+            // Draw CustomScrollBar if needed
             if (hasScroll)
             {
-                int trackX = w - 10;
-                int trackY = 6;
-                int trackH = h - 12;
-
-                int thumbH = (std::max)(18, trackH * pState->viewportHeight / pState->contentHeight);
-                int maxOffset = pState->contentHeight - pState->viewportHeight;
-                int thumbY = trackY + (maxOffset > 0 ? (pState->scrollOffset * (trackH - thumbH) / maxOffset) : 0);
-
-                RECT rcThumb = { trackX, thumbY, trackX + 4, thumbY + thumbH };
-                HBRUSH hbrThumb = CreateSolidBrush(pState->isDraggingScroll ? RGB(120, 125, 135) : RGB(80, 85, 95));
-                FillRect(hMemDC, &rcThumb, hbrThumb);
-                DeleteObject(hbrThumb);
+                RECT rcScroll = { w - 14, 6, w - 2, h - 6 };
+                pState->m_vScroll.SetBounds(rcScroll);
+                pState->m_vScroll.SetRange(0, (std::max)(0, pState->contentHeight - 1), pState->viewportHeight);
+                pState->scrollOffset = pState->m_vScroll.GetPos();
+                pState->m_vScroll.Paint(hMemDC);
             }
 
             // Outer Frame Border
@@ -571,21 +585,14 @@ namespace
             int x = GET_X_LPARAM(lParam);
             int y = GET_Y_LPARAM(lParam);
 
-            if (pState->isDraggingScroll)
+            POINT pt = { x, y };
+            if (pState->m_vScroll.OnMouseMove(pt, hWnd))
             {
-                RECT rcClient;
-                GetClientRect(hWnd, &rcClient);
-                int trackH = rcClient.bottom - 12;
-                int thumbH = (std::max)(18, trackH * pState->viewportHeight / pState->contentHeight);
-                int maxOffset = pState->contentHeight - pState->viewportHeight;
-                int deltaY = y - pState->dragStartY;
-                int trackTravel = trackH - thumbH;
-                if (trackTravel > 0)
-                {
-                    int newOffset = pState->dragStartOffset + (deltaY * maxOffset / trackTravel);
-                    pState->scrollOffset = (std::max)(0, (std::min)(maxOffset, newOffset));
-                    InvalidateRect(hWnd, NULL, FALSE);
-                }
+                pState->scrollOffset = pState->m_vScroll.GetPos();
+                InvalidateRect(hWnd, NULL, FALSE);
+            }
+            if (pState->m_vScroll.IsDragging())
+            {
                 return 0;
             }
 
@@ -627,12 +634,10 @@ namespace
         {
             if (!pState) break;
             int zDelta = GET_WHEEL_DELTA_WPARAM(wParam);
-            int maxOffset = (std::max)(0, pState->contentHeight - pState->viewportHeight);
-            if (maxOffset > 0)
+            if (pState->contentHeight > pState->viewportHeight)
             {
-                int step = pState->itemHeight * 2;
-                pState->scrollOffset -= (zDelta > 0 ? step : -step);
-                pState->scrollOffset = (std::max)(0, (std::min)(maxOffset, pState->scrollOffset));
+                pState->m_vScroll.OnMouseWheel((short)zDelta, pState->itemHeight * 2, hWnd);
+                pState->scrollOffset = pState->m_vScroll.GetPos();
                 InvalidateRect(hWnd, NULL, FALSE);
             }
             return 0;
@@ -671,12 +676,11 @@ namespace
 
             // Scrollbar track hit test
             bool hasScroll = (pState->contentHeight > pState->viewportHeight);
-            if (hasScroll && x >= rcClient.right - 14)
+            POINT pt = { x, y };
+            if (hasScroll && pState->m_vScroll.OnLButtonDown(pt, hWnd))
             {
-                pState->isDraggingScroll = true;
-                pState->dragStartY = y;
-                pState->dragStartOffset = pState->scrollOffset;
-                SetCapture(hWnd);
+                pState->scrollOffset = pState->m_vScroll.GetPos();
+                InvalidateRect(hWnd, NULL, FALSE);
                 return 0;
             }
 
@@ -806,10 +810,15 @@ namespace
 
         case WM_LBUTTONUP:
         {
-            if (pState && pState->isDraggingScroll)
+            if (pState)
             {
-                pState->isDraggingScroll = false;
-                InvalidateRect(hWnd, NULL, FALSE);
+                POINT pt = { GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
+                if (pState->m_vScroll.OnLButtonUp(pt, hWnd))
+                {
+                    pState->scrollOffset = pState->m_vScroll.GetPos();
+                    if (!pState->isDone) SetCapture(hWnd);
+                    InvalidateRect(hWnd, NULL, FALSE);
+                }
             }
             return 0;
         }

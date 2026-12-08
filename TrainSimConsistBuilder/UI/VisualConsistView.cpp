@@ -1259,6 +1259,13 @@ static void StartBackgroundLoading(VisualConsistState* pState, HWND hWnd)
         {
             fut.get();
         }
+
+        // Guarantee completion signal so status never stays stuck on "Loading..."
+        if (pState->loadGeneration == currentGen && IsWindow(hWnd))
+        {
+            auto pDone = new UnitLoadedPayload{ currentGen, (size_t)-1, nullptr };
+            PostMessageW(hWnd, WM_VCV_UNIT_LOADED, 0, (LPARAM)pDone);
+        }
     }).detach();
 }
 
@@ -2346,6 +2353,15 @@ static LRESULT CALLBACK VisualConsistWndProc(HWND hWnd, UINT uMsg, WPARAM wParam
         {
             // Stale consist payload from previous selection! Discard immediately with zero overhead!
             delete pPayload->pUnit;
+            delete pPayload;
+            break;
+        }
+
+        if (pPayload->index == (size_t)-1)
+        {
+            pState->isLoading = false;
+            pState->loadedUnitCount = (int)pState->units.size();
+            InvalidateRect(hWnd, NULL, FALSE);
             delete pPayload;
             break;
         }

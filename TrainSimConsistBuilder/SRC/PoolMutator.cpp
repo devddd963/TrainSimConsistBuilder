@@ -725,6 +725,19 @@ namespace PoolMutator
             double maxVel = (consist.trainCfg.maxVelocity > 0.0) ? consist.trainCfg.maxVelocity : 120.0;
             double perfFactor = (consist.trainCfg.perfFactor > 0.0) ? consist.trainCfg.perfFactor : 1.0;
 
+            if (options.insertSource == InsertSource::TrainBlueprint)
+            {
+                int bpIdx = options.blueprintIndex;
+                if (bpIdx < 0 && !options.selectedBlueprintPools.empty()) bpIdx = options.selectedBlueprintPools[0].first;
+                else if (bpIdx < 0 && !options.selectedBlueprintIndices.empty()) bpIdx = options.selectedBlueprintIndices[0];
+                if (bpIdx >= 0 && bpIdx < (int)TrainConfigManager::g_LoadedConfigsCache.size())
+                {
+                    const auto& bpCfg = TrainConfigManager::g_LoadedConfigsCache[bpIdx];
+                    if (bpCfg.maxSpeedKmph > 0.0) maxVel = bpCfg.maxSpeedKmph;
+                    if (bpCfg.perfFactor > 0.0) perfFactor = bpCfg.perfFactor;
+                }
+            }
+
             if (ConsistWriter::SaveConsist(outPath, trainCfgId, displayName, maxVel, perfFactor, consist.units))
             {
                 result.affectedFiles.push_back(outPath);
@@ -839,6 +852,19 @@ namespace PoolMutator
 
             double maxVel = (consist.trainCfg.maxVelocity > 0.0) ? consist.trainCfg.maxVelocity : 120.0;
             double perfFactor = (consist.trainCfg.perfFactor > 0.0) ? consist.trainCfg.perfFactor : 1.0;
+
+            if (options.insertSource == InsertSource::TrainBlueprint)
+            {
+                int bpIdx = options.blueprintIndex;
+                if (bpIdx < 0 && !options.selectedBlueprintPools.empty()) bpIdx = options.selectedBlueprintPools[0].first;
+                else if (bpIdx < 0 && !options.selectedBlueprintIndices.empty()) bpIdx = options.selectedBlueprintIndices[0];
+                if (bpIdx >= 0 && bpIdx < (int)TrainConfigManager::g_LoadedConfigsCache.size())
+                {
+                    const auto& bpCfg = TrainConfigManager::g_LoadedConfigsCache[bpIdx];
+                    if (bpCfg.maxSpeedKmph > 0.0) maxVel = bpCfg.maxSpeedKmph;
+                    if (bpCfg.perfFactor > 0.0) perfFactor = bpCfg.perfFactor;
+                }
+            }
 
             if (ConsistWriter::SaveConsist(outPath, trainCfgId, displayName, maxVel, perfFactor, consist.units))
             {
@@ -1239,24 +1265,50 @@ namespace PoolMutator
             if (!pTargetPal || pTargetPal->pools.empty()) continue;
 
             // Find a pool in this palette matching the vehicle type (engine vs wagon)
+            // Smart Blueprint Layout: keep the last wagon pool (e.g. CABOOSE) for the tail of the consist,
+            // and never insert it into middle wagon slots when middle wagon pools exist.
             RepSourcePool* pTargetPool = nullptr;
             size_t numPools = pTargetPal->pools.size();
 
-            for (size_t k = 0; k < numPools; ++k)
+            int lastWagonPoolIdx = -1;
+            int middleWagonPoolCount = 0;
+            if (!bu.isEngine && numPools >= 2)
             {
-                size_t pIdx = (pTargetPal->nextPoolIdx + k) % numPools;
-                auto& pl = pTargetPal->pools[pIdx];
-                if (bu.isEngine && !pl.engineUnits.empty())
+                for (int idx = (int)numPools - 1; idx >= 0; --idx)
                 {
-                    pTargetPool = &pl;
-                    pTargetPal->nextPoolIdx = (pIdx + 1) % numPools;
-                    break;
+                    if (!pTargetPal->pools[idx].wagonUnits.empty())
+                    {
+                        if (lastWagonPoolIdx < 0) lastWagonPoolIdx = idx;
+                        else middleWagonPoolCount++;
+                    }
                 }
-                else if (!bu.isEngine && !pl.wagonUnits.empty())
+            }
+
+            bool isTailSlot = (!bu.isEngine && !units.empty() && bu.unitIndex == (int)units.size() - 1);
+
+            if (isTailSlot && lastWagonPoolIdx >= 0)
+            {
+                pTargetPool = &pTargetPal->pools[lastWagonPoolIdx];
+            }
+            else
+            {
+                for (size_t k = 0; k < numPools; ++k)
                 {
-                    pTargetPool = &pl;
-                    pTargetPal->nextPoolIdx = (pIdx + 1) % numPools;
-                    break;
+                    size_t pIdx = (pTargetPal->nextPoolIdx + k) % numPools;
+                    auto& pl = pTargetPal->pools[pIdx];
+                    if (bu.isEngine && !pl.engineUnits.empty())
+                    {
+                        pTargetPool = &pl;
+                        pTargetPal->nextPoolIdx = (pIdx + 1) % numPools;
+                        break;
+                    }
+                    else if (!bu.isEngine && !pl.wagonUnits.empty())
+                    {
+                        if (middleWagonPoolCount > 0 && (int)pIdx == lastWagonPoolIdx) continue;
+                        pTargetPool = &pl;
+                        pTargetPal->nextPoolIdx = (pIdx + 1) % numPools;
+                        break;
+                    }
                 }
             }
 

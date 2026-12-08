@@ -38,23 +38,9 @@ namespace UIScale
         s_CurrentDpi = QueryWindowDpi(hWnd);
         if (s_CurrentDpi == 0) s_CurrentDpi = 96;
 
-        // Effective width normalized to 96 DPI
-        float effectiveWidth = (float)clientWidth;
-
-        // If clientWidth is provided in physical pixels at high DPI (e.g. 125%, 150%),
-        // normalize to logical points first:
+        // Pure Per-Monitor DPI scaling (no arbitrary resolution baseline multiplier)
         float dpiRatio = (float)s_CurrentDpi / 96.0f;
-        float logicalWidth = (dpiRatio > 0.01f) ? (effectiveWidth / dpiRatio) : effectiveWidth;
-
-        // Compute ratio against baseline 1600px width
-        float ratio = 1.0f;
-        if (logicalWidth > 0.0f)
-        {
-            ratio = logicalWidth / BASELINE_WIDTH;
-        }
-
-        // Clamp ratio to safe readable bounds
-        s_Scale = (std::max)(MIN_SCALE, (std::min)(MAX_SCALE, ratio));
+        s_Scale = (std::max)(MIN_SCALE, (std::min)(MAX_SCALE, dpiRatio));
     }
 
     float GetScale()
@@ -77,9 +63,8 @@ namespace UIScale
         UINT dpi = s_CurrentDpi;
         if (dpi == 0) dpi = QueryWindowDpi(hWnd);
 
-        // Apply scale factor to point size
-        float scaledPointSize = (float)basePointSize * s_Scale;
-        int nHeight = -MulDiv((int)std::round(scaledPointSize * 10.0f), (int)dpi, 720);
+        // Point size is already DPI-independent; MulDiv(..., dpi, 720) applies the monitor DPI once
+        int nHeight = -MulDiv((int)std::round((float)basePointSize * 10.0f), (int)dpi, 720);
 
         LOGFONTW lf = { 0 };
         lf.lfHeight = nHeight;
@@ -116,8 +101,7 @@ namespace UIScale
         UINT dpi = s_CurrentDpi;
         if (dpi == 0) dpi = QueryWindowDpi(hWnd);
 
-        float scaledPointSize = basePointSize * s_Scale;
-        int nHeight = -MulDiv((int)std::round(scaledPointSize * 10.0f), (int)dpi, 720);
+        int nHeight = -MulDiv((int)std::round(basePointSize * 10.0f), (int)dpi, 720);
 
         LOGFONTW lf = { 0 };
         lf.lfHeight = nHeight;

@@ -1,8 +1,10 @@
 #include "CommandBar.h"
+#include "CustomDropDownMenu.h"
 #include "UIScaleEngine.h"
 #include "../SRC/Updater.h"
 #include <uxtheme.h>
 #include <vsstyle.h>
+#include <vector>
 
 struct CommandItem
 {
@@ -28,6 +30,10 @@ struct CommandBarState
     int pressedIndex = -1;
     BOOL pressedInDropdown = FALSE;
     BOOL bTrackingMouse = FALSE;
+    std::vector<int> overflowIndices;
+    RECT rcOverflow = { 0 };
+    BOOL hoverOverflow = FALSE;
+    BOOL pressedOverflow = FALSE;
 };
 
 static CommandBarState g_State;
@@ -69,6 +75,19 @@ static void UpdateScaledFonts(HWND hWnd)
     }
 }
 
+static int MeasureCommandIconWidth(HDC hdc, const CommandItem& item)
+{
+    if (!item.iconGlyph || wcslen(item.iconGlyph) == 0) return 0;
+    HFONT hIconFont = (item.id == CMD_ACTION_NEW_CONSIST && g_State.hFontIconsSmall)
+        ? g_State.hFontIconsSmall
+        : g_State.hFontIcons;
+    HGDIOBJ hOld = hIconFont ? SelectObject(hdc, hIconFont) : NULL;
+    SIZE szIcon = { 0 };
+    GetTextExtentPoint32W(hdc, item.iconGlyph, (int)wcslen(item.iconGlyph), &szIcon);
+    if (hOld) SelectObject(hdc, hOld);
+    return szIcon.cx + 2;
+}
+
 static void RecalculateItemLayout(int barWidth, int barHeight, HDC hdc = NULL, HWND hWnd = NULL)
 {
     // Update global UI scale based on available width
@@ -102,7 +121,7 @@ static void RecalculateItemLayout(int barWidth, int barHeight, HDC hdc = NULL, H
         {
             GetTextExtentPoint32W(hdc, g_Items[i].label, (int)wcslen(g_Items[i].label), &sz);
         }
-        int iconW = (g_Items[i].iconGlyph && wcslen(g_Items[i].iconGlyph) > 0) ? UIScale::Px(16) : 0;
+        int iconW = MeasureCommandIconWidth(hdc, g_Items[i]);
         int gap = (iconW > 0 && sz.cx > 0) ? UIScale::Px(5) : 0;
         int pad = UIScale::Px(6); // Dynamically scaled side padding
         int chevronW = g_Items[i].hasChevron ? UIScale::Px(20) : 0;
@@ -119,12 +138,29 @@ static void RecalculateItemLayout(int barWidth, int barHeight, HDC hdc = NULL, H
         ReleaseDC(hWnd, hdc);
     }
 
+    g_State.overflowIndices.clear();
+    g_State.rcOverflow = { 0, 0, 0, 0 };
+
+    // Pre-check if all visible items fit without overflow
+    int totalLeftW = 0;
+    int totalRightW = 0;
+    for (int i = 0; i < g_NumItems; ++i)
+    {
+        if (!g_Items[i].isVisible) continue;
+        if (g_Items[i].isRightAligned) totalRightW += g_Items[i].fixedWidth;
+        else totalLeftW += g_Items[i].fixedWidth;
+    }
+
+    bool needsOverflow = (totalLeftW + UIScale::Px(4) + totalRightW > barWidth);
+    int overflowBtnW = needsOverflow ? UIScale::Px(34) : 0;
+
     int currentLeftX = 0;
     int currentRightX = barWidth;
     int topY = 0;
     int itemHeight = barHeight;
 
-    // Layout left-aligned items
+    // Layout left-aligned items (reserving room for overflow button if needed)
+    int maxLeftX = barWidth - overflowBtnW;
     for (int i = 0; i < g_NumItems; ++i)
     {
         if (!g_Items[i].isVisible)
@@ -135,6 +171,12 @@ static void RecalculateItemLayout(int barWidth, int barHeight, HDC hdc = NULL, H
 
         if (!g_Items[i].isRightAligned)
         {
+            if (needsOverflow && currentLeftX + g_Items[i].fixedWidth > maxLeftX)
+            {
+                g_Items[i].rc = { 0, 0, 0, 0 };
+                g_State.overflowIndices.push_back(i);
+                continue;
+            }
             g_Items[i].rc.left = currentLeftX;
             g_Items[i].rc.right = currentLeftX + g_Items[i].fixedWidth;
             g_Items[i].rc.top = topY;
@@ -144,10 +186,11 @@ static void RecalculateItemLayout(int barWidth, int barHeight, HDC hdc = NULL, H
         }
     }
 
-    // Zero-overlap collision barrier: right buttons can NEVER cross into left buttons
-    int leftBoundary = currentLeftX + UIScale::Px(4);
+    // Zero-overlap collision barrier: leave room for the overflow [•••] button right before the right group
+    int leftBoundary = currentLeftX + UIScale::Px(4) + overflowBtnW;
 
     // Layout right-aligned items from right edge inward (in reverse order)
+    std::vector<int> rightOverflow;
     for (int i = g_NumItems - 1; i >= 0; --i)
     {
         if (!g_Items[i].isVisible)
@@ -162,10 +205,11 @@ static void RecalculateItemLayout(int barWidth, int barHeight, HDC hdc = NULL, H
             int rightX = currentRightX;
             int leftX = rightX - itemW;
 
-            // Prevent collision / overlap under tight window widths
+            // Prevent collision / overlap under tight window widths -> move to overflow dropdown
             if (leftX < leftBoundary)
             {
                 g_Items[i].rc = { 0, 0, 0, 0 };
+                rightOverflow.push_back(i);
                 continue;
             }
 
@@ -176,6 +220,21 @@ static void RecalculateItemLayout(int barWidth, int barHeight, HDC hdc = NULL, H
 
             currentRightX -= itemW;
         }
+    }
+
+    // Append overflowed right items in natural left-to-right order
+    for (auto it = rightOverflow.rbegin(); it != rightOverflow.rend(); ++it)
+    {
+        g_State.overflowIndices.push_back(*it);
+    }
+    if (!g_State.overflowIndices.empty())
+    {
+        // Place [•••] directly to the left of the innermost visible right button (e.g. before Train Configs)
+        g_State.rcOverflow = { currentRightX - overflowBtnW, topY, currentRightX, topY + itemHeight };
+    }
+    else
+    {
+        g_State.rcOverflow = { 0, 0, 0, 0 };
     }
 }
 
@@ -222,7 +281,9 @@ static LRESULT CALLBACK CommandBarProc(HWND hWnd, UINT uMsg, WPARAM wParam, LPAR
             g_State.bTrackingMouse = TRUE;
         }
 
-        int hit = HitTestCommandItem(x, y);
+        POINT pt = { x, y };
+        BOOL hitOv = (!g_State.overflowIndices.empty() && PtInRect(&g_State.rcOverflow, pt));
+        int hit = hitOv ? -1 : HitTestCommandItem(x, y);
         BOOL inDropdown = FALSE;
         if (hit != -1 && g_Items[hit].hasChevron)
         {
@@ -233,10 +294,11 @@ static LRESULT CALLBACK CommandBarProc(HWND hWnd, UINT uMsg, WPARAM wParam, LPAR
             }
         }
 
-        if (hit != g_State.hoverIndex || inDropdown != g_State.hoverInDropdown)
+        if (hit != g_State.hoverIndex || inDropdown != g_State.hoverInDropdown || hitOv != g_State.hoverOverflow)
         {
             g_State.hoverIndex = hit;
             g_State.hoverInDropdown = inDropdown;
+            g_State.hoverOverflow = hitOv;
             InvalidateRect(hWnd, NULL, FALSE);
         }
     }
@@ -245,12 +307,14 @@ static LRESULT CALLBACK CommandBarProc(HWND hWnd, UINT uMsg, WPARAM wParam, LPAR
     case WM_MOUSELEAVE:
     {
         g_State.bTrackingMouse = FALSE;
-        if (g_State.hoverIndex != -1 || g_State.pressedIndex != -1)
+        if (g_State.hoverIndex != -1 || g_State.pressedIndex != -1 || g_State.hoverOverflow || g_State.pressedOverflow)
         {
             g_State.hoverIndex = -1;
             g_State.hoverInDropdown = FALSE;
             g_State.pressedIndex = -1;
             g_State.pressedInDropdown = FALSE;
+            g_State.hoverOverflow = FALSE;
+            g_State.pressedOverflow = FALSE;
             InvalidateRect(hWnd, NULL, FALSE);
         }
     }
@@ -260,11 +324,22 @@ static LRESULT CALLBACK CommandBarProc(HWND hWnd, UINT uMsg, WPARAM wParam, LPAR
     {
         int x = LOWORD(lParam);
         int y = HIWORD(lParam);
+        POINT pt = { x, y };
+
+        if (!g_State.overflowIndices.empty() && PtInRect(&g_State.rcOverflow, pt))
+        {
+            g_State.pressedOverflow = TRUE;
+            g_State.pressedIndex = -1;
+            SetCapture(hWnd);
+            InvalidateRect(hWnd, NULL, FALSE);
+            break;
+        }
 
         int hit = HitTestCommandItem(x, y);
         if (hit != -1)
         {
             g_State.pressedIndex = hit;
+            g_State.pressedOverflow = FALSE;
             g_State.pressedInDropdown = FALSE;
             if (g_Items[hit].hasChevron && x >= g_Items[hit].rc.right - UIScale::Px(20))
             {
@@ -285,16 +360,43 @@ static LRESULT CALLBACK CommandBarProc(HWND hWnd, UINT uMsg, WPARAM wParam, LPAR
 
         int x = LOWORD(lParam);
         int y = HIWORD(lParam);
+        POINT pt = { x, y };
 
-        int hit = HitTestCommandItem(x, y);
+        BOOL wasOverflow = g_State.pressedOverflow;
+        BOOL hitOv = (!g_State.overflowIndices.empty() && PtInRect(&g_State.rcOverflow, pt));
+
+        int hit = hitOv ? -1 : HitTestCommandItem(x, y);
         int clicked = g_State.pressedIndex;
         BOOL wasInDropdown = g_State.pressedInDropdown;
         g_State.pressedIndex = -1;
         g_State.pressedInDropdown = FALSE;
+        g_State.pressedOverflow = FALSE;
 
         InvalidateRect(hWnd, NULL, FALSE);
 
-        if (clicked != -1 && clicked == hit)
+        if (wasOverflow && hitOv && !g_State.overflowIndices.empty())
+        {
+            std::vector<DropDownItem> menuItems;
+            menuItems.reserve(g_State.overflowIndices.size());
+            for (int idx : g_State.overflowIndices)
+            {
+                const auto& it = g_Items[idx];
+                menuItems.push_back(DropDownItem::Action(
+                    it.id,
+                    it.iconGlyph ? it.iconGlyph : L"",
+                    it.label ? it.label : L""
+                ));
+            }
+            RECT rcAnchor = g_State.rcOverflow;
+            HWND hMainWnd = GetParent(hWnd);
+            MapWindowPoints(hWnd, hMainWnd, (LPPOINT)&rcAnchor, 2);
+            int selId = CustomDropDownMenu::ShowSingleSelect(hMainWnd, rcAnchor, menuItems, -1, 210);
+            if (selId > 0)
+            {
+                SendMessage(hMainWnd, WM_COMMANDBAR_ACTION, selId, 0);
+            }
+        }
+        else if (clicked != -1 && clicked == hit)
         {
             HWND hMainWnd = GetParent(hWnd);
             SendMessage(hMainWnd, WM_COMMANDBAR_ACTION, g_Items[clicked].id, wasInDropdown ? 1 : 0);
@@ -327,6 +429,7 @@ static LRESULT CALLBACK CommandBarProc(HWND hWnd, UINT uMsg, WPARAM wParam, LPAR
         {
             if (!g_Items[i].isVisible) continue;
             RECT rcCell = g_Items[i].rc;
+            if (IsRectEmpty(&rcCell)) continue;
 
             RECT rcLeftHighlight = rcCell;
             RECT rcRightHighlight = rcCell;
@@ -457,7 +560,7 @@ static LRESULT CALLBACK CommandBarProc(HWND hWnd, UINT uMsg, WPARAM wParam, LPAR
                 GetTextExtentPoint32W(hmemDC, g_Items[i].label, (int)wcslen(g_Items[i].label), &szText);
             }
 
-            int iconW = (g_Items[i].iconGlyph && wcslen(g_Items[i].iconGlyph) > 0) ? UIScale::Px(16) : 0;
+            int iconW = MeasureCommandIconWidth(hmemDC, g_Items[i]);
             int gap = (iconW > 0 && szText.cx > 0) ? UIScale::Px(5) : 0;
             int totalContentW = iconW + gap + szText.cx;
 
@@ -476,7 +579,7 @@ static LRESULT CALLBACK CommandBarProc(HWND hWnd, UINT uMsg, WPARAM wParam, LPAR
                 }
 
                 SelectObject(hmemDC, hIconFontToUse ? hIconFontToUse : GetStockObject(DEFAULT_GUI_FONT));
-                DrawTextW(hmemDC, g_Items[i].iconGlyph, -1, &rcIcon, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                DrawTextW(hmemDC, g_Items[i].iconGlyph, -1, &rcIcon, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_NOCLIP);
             }
 
             // Draw Text Label
@@ -486,6 +589,30 @@ static LRESULT CALLBACK CommandBarProc(HWND hWnd, UINT uMsg, WPARAM wParam, LPAR
                 SelectObject(hmemDC, g_State.hFontMain ? g_State.hFontMain : GetStockObject(DEFAULT_GUI_FONT));
                 DrawTextW(hmemDC, g_Items[i].label, -1, &rcText, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
             }
+        }
+
+        // 2b. Draw Overflow [•••] Button if any items didn't fit
+        if (!g_State.overflowIndices.empty() && !IsRectEmpty(&g_State.rcOverflow))
+        {
+            RECT rcOv = g_State.rcOverflow;
+            if (g_State.pressedOverflow || g_State.hoverOverflow)
+            {
+                HBRUSH hbrOv = CreateSolidBrush(g_State.pressedOverflow ? RGB(55, 55, 55) : RGB(45, 45, 45));
+                FillRect(hmemDC, &rcOv, hbrOv);
+                DeleteObject(hbrOv);
+            }
+
+            HPEN hOvSep = CreatePen(PS_SOLID, 1, lineCol);
+            HPEN hOldOvSep = (HPEN)SelectObject(hmemDC, hOvSep);
+            MoveToEx(hmemDC, rcOv.left, 0, NULL);
+            LineTo(hmemDC, rcOv.left, rcClient.bottom);
+            SelectObject(hmemDC, hOldOvSep);
+            DeleteObject(hOvSep);
+
+            SetBkMode(hmemDC, TRANSPARENT);
+            SetTextColor(hmemDC, (g_State.hoverOverflow || g_State.pressedOverflow) ? RGB(255, 255, 255) : RGB(200, 200, 200));
+            SelectObject(hmemDC, g_State.hFontIcons ? g_State.hFontIcons : GetStockObject(DEFAULT_GUI_FONT));
+            DrawTextW(hmemDC, L"\xE712", -1, &rcOv, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
         }
 
         // 3. Draw bottom separator line

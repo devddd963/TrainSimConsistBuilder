@@ -30,6 +30,20 @@ namespace DatabaseManager
     bool LoadStockMap(std::unordered_map<std::wstring, StockItem>& outMap);
     bool SyncStockDiff(const std::vector<StockItem>& toInsert, const std::vector<StockItem>& toUpdate, const std::vector<std::pair<std::wstring, std::wstring>>& toDelete);
 
+    // Consist Metadata Cache persistence (fileName, unitsCount, lastWriteTime, fileSize, modifiedStr)
+    struct ConsistCacheEntry
+    {
+        std::wstring fileName;
+        int unitsCount = 0;
+        uint64_t lastWriteTime = 0;
+        uint64_t fileSize = 0;
+        std::wstring modifiedStr;
+    };
+    bool LoadConsistMap(std::unordered_map<std::wstring, ConsistCacheEntry>& outMap);
+    void SaveConsistCache(const std::vector<ConsistCacheEntry>& entries);
+    void UpsertConsistCache(const ConsistCacheEntry& entry);
+    void DeleteConsistCache(const std::wstring& fileName);
+
     // Pool Presets persistence
     bool LoadPoolPresets(std::vector<PoolManager::PoolPreset>& outPresets);
     bool SavePoolPresets(const std::vector<PoolManager::PoolPreset>& presets);

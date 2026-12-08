@@ -14,6 +14,19 @@ int APIENTRY wWinMain(_In_ HINSTANCE hInstance,
 {
     UNREFERENCED_PARAMETER(hPrevInstance);
 
+    // Enable Per-Monitor V2 DPI Awareness before creating any windows
+    {
+        typedef BOOL(WINAPI* FnSetProcessDpiAwarenessContext)(HANDLE);
+        HMODULE hUser32 = GetModuleHandleW(L"user32.dll");
+        FnSetProcessDpiAwarenessContext pSetDpiCtx = hUser32
+            ? (FnSetProcessDpiAwarenessContext)GetProcAddress(hUser32, "SetProcessDpiAwarenessContext")
+            : NULL;
+        if (!pSetDpiCtx || !pSetDpiCtx((HANDLE)-4 /* DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 */))
+        {
+            SetProcessDPIAware();
+        }
+    }
+
     wchar_t szExePath[MAX_PATH] = { 0 };
     GetModuleFileNameW(NULL, szExePath, MAX_PATH);
     PathRemoveFileSpecW(szExePath);

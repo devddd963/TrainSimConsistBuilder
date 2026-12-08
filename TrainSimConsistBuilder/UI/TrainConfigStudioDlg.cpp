@@ -17,6 +17,8 @@
 #include "../SRC/DatabaseManager.h"
 #include <windowsx.h>
 #include <dwmapi.h>
+#include <gdiplus.h>
+#pragma comment(lib, "gdiplus.lib")
 #include <shellapi.h>
 #include <filesystem>
 #include <set>
@@ -140,6 +142,8 @@ struct ClickControl
         BTN_EDIT_PERFFACTOR,
         BTN_EDIT_DESC,
         BTN_BIND_SMART_MATCH,
+        BTN_BIND_TOGGLE_MATCH_UNTAGGED,
+        BTN_POOL_CLEAR_TAGS,
         BTN_BIND_SAVE,
         BTN_BIND_OPEN_FOLDER,
         BTN_BIND_POOL_COLLAPSE_TOGGLE,
@@ -252,17 +256,23 @@ struct StudioDlgState
     TrainConfigManager::TrainBinding activeBinding;
     bool isDirtyBlueprint = false;
     bool isDirtyBindings = false;
+    bool matchUntaggedByName = false;
+    float matchUntaggedAnim = 0.0f;
 
     // Scroll States
     int sidebarScrollY = 0;
     int editorScrollY = 0;
+    int pageScrollY = 0;
     int bindingsScrollY = 0;
     int totalSidebarH = 0;
     int totalEditorH = 0;
+    int totalPageH = 0;
     int totalBindingsH = 0;
+    RECT rcPoolsBoxLast = { 0, 0, 0, 0 };
 
     CustomScrollBar m_sidebarScroll;
     CustomScrollBar m_editorScroll;
+    CustomScrollBar m_pageScroll;
     CustomScrollBar m_bindingsScroll;
 
     // Fonts
@@ -371,6 +381,17 @@ struct StudioDlgState
 
     void SwitchToTab(int tabIndex)
     {
+        if (!activeConfig.filePath.empty())
+        {
+            TrainConfigManager::SaveTrainConfig(activeConfig.filePath, activeConfig);
+        }
+        if (isDirtyBindings && !activeConfig.id.empty())
+        {
+            activeBinding.trainID = activeConfig.id;
+            activeBinding.configName = activeConfig.name;
+            TrainConfigManager::SaveTrainBinding(activeConfig, activeBinding);
+            isDirtyBindings = false;
+        }
         activeTab = tabIndex;
         if (hTitleBar && IsWindow(hTitleBar))
         {
@@ -381,9 +402,13 @@ struct StudioDlgState
 
         // Reset editor scroll positions on tab change (preserve sidebar scroll)
         m_editorScroll.SetPos(0);
+        m_pageScroll.SetPos(0);
         m_bindingsScroll.SetPos(0);
         editorScrollY = 0;
+        pageScrollY = 0;
         bindingsScrollY = 0;
+
+        ShowEditorFields(activeTab == 0 && !selectedCategory.empty() && selectedConfigIdx >= 0);
 
         if (activeTab == 1)
         {
@@ -429,7 +454,15 @@ struct StudioDlgState
         }
     }
     void SyncActiveConfigFromFields() {}
-    void ShowEditorFields(bool) {}
+    void ShowEditorFields(bool bShow)
+    {
+        int cmd = bShow ? SW_SHOW : SW_HIDE;
+        HWND fields[] = { hEditBpName, hEditBpId, hEditBpType, hEditBpCategory, hEditBpSpeed, hEditBpPerf, hEditBpDesc };
+        for (HWND hEd : fields)
+        {
+            if (hEd && IsWindow(hEd)) ShowWindow(hEd, cmd);
+        }
+    }
 };
 
 static void SyncBlueprintEditsFromConfig(StudioDlgState* pState)
@@ -716,7 +749,7 @@ static TrainConfigManager::TrainBindingPool* GetBindingPoolByIndex(TrainConfigMa
     return &binding.pools[poolIdx];
 }
 
-static int AutoPopulateBlueprintBindings(const TrainConfigManager::TrainConfig& cfg, TrainConfigManager::TrainBinding& outBinding)
+static int AutoPopulateBlueprintBindings(const TrainConfigManager::TrainConfig& cfg, TrainConfigManager::TrainBinding& outBinding, bool matchUntaggedByName = false)
 {
     EnterCriticalSection(&g_StockCacheCS);
     if (g_StockCache.empty())
@@ -745,6 +778,18 @@ static int AutoPopulateBlueprintBindings(const TrainConfigManager::TrainConfig& 
             }
         }
 
+        if (tags.empty() && !matchUntaggedByName)
+        {
+            continue; // Leave untagged pools unassigned when toggle is OFF
+        }
+
+        auto containsCI = [](const std::wstring& hay, const std::wstring& needle) -> bool {
+            if (needle.empty()) return false;
+            auto it = std::search(hay.begin(), hay.end(), needle.begin(), needle.end(),
+                [](wchar_t a, wchar_t b) { return towlower(a) == towlower(b); });
+            return it != hay.end();
+        };
+
         for (const auto& stock : g_StockCache)
         {
             if (pBP->units.size() >= 24) break;
@@ -752,16 +797,24 @@ static int AutoPopulateBlueprintBindings(const TrainConfigManager::TrainConfig& 
             bool tagMatch = false;
             if (tags.empty())
             {
-                tagMatch = true;
+                // Match untagged pool by poolName against filename, folder, category, and details
+                if (!pool.poolName.empty() &&
+                    (containsCI(stock.szFileName, pool.poolName) ||
+                     containsCI(stock.szFolder, pool.poolName) ||
+                     containsCI(stock.szCategory, pool.poolName) ||
+                     containsCI(stock.szDetails, pool.poolName)))
+                {
+                    tagMatch = true;
+                }
             }
             else
             {
                 for (const auto& t : tags)
                 {
-                    if (stock.szFileName.find(t) != std::wstring::npos ||
-                        stock.szFolder.find(t) != std::wstring::npos ||
-                        stock.szCategory.find(t) != std::wstring::npos ||
-                        stock.szDetails.find(t) != std::wstring::npos)
+                    if (containsCI(stock.szFileName, t) ||
+                        containsCI(stock.szFolder, t) ||
+                        containsCI(stock.szCategory, t) ||
+                        containsCI(stock.szDetails, t))
                     {
                         tagMatch = true;
                         break;
@@ -1912,12 +1965,12 @@ static LRESULT CALLBACK TrainConfigStudioWndProc(HWND hWnd, UINT uMsg, WPARAM wP
                 int editorTop = topY + 1;
                 int editorH = h - editorTop;
 
-            RECT rcEditorScroll = { w - 10, editorTop + 2, w - 2, h - 2 };
-            pState->m_editorScroll.SetBounds(rcEditorScroll);
-            pState->m_editorScroll.SetRange(0, (std::max)(0, pState->totalEditorH - 1), editorH);
-            pState->editorScrollY = pState->m_editorScroll.GetPos();
+            RECT rcPageScroll = { w - 10, editorTop + 2, w - 2, h - 2 };
+            pState->m_pageScroll.SetBounds(rcPageScroll);
+            pState->m_pageScroll.SetRange(0, (std::max)(0, pState->totalPageH - 1), editorH);
+            pState->pageScrollY = pState->m_pageScroll.GetPos();
 
-            int edY = topY + 16 - pState->editorScrollY;
+            int edY = topY + 16 - pState->pageScrollY;
 
             RECT rcEditorClip = { editorX - 4, topY, w, h };
             HRGN hRgnEditorClip = CreateRectRgn(rcEditorClip.left, rcEditorClip.top, rcEditorClip.right, rcEditorClip.bottom);
@@ -2052,34 +2105,43 @@ static LRESULT CALLBACK TrainConfigStudioWndProc(HWND hWnd, UINT uMsg, WPARAM wP
                     DrawTextW(hdcMem, label, -1, &rcLbl, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
                 };
 
+                auto positionEditField = [&](HWND hEd, int x, int y, int ew, int eh) {
+                    if (!hEd) return;
+                    if (y < topY || y + eh > h) {
+                        ShowWindow(hEd, SW_HIDE);
+                    } else {
+                        SetWindowPos(hEd, NULL, x, y, ew, eh, SWP_NOZORDER | SWP_SHOWWINDOW | SWP_NOACTIVATE);
+                    }
+                };
+
                 // Row 1: Train Name & Train ID
                 drawStudioLabel(L"Train Name", col1LabelX, col1ValX, curRowY);
-                if (pState->hEditBpName) SetWindowPos(pState->hEditBpName, NULL, col1ValX, curRowY, col1ValW, fieldH, SWP_NOZORDER | SWP_SHOWWINDOW | SWP_NOACTIVATE);
+                positionEditField(pState->hEditBpName, col1ValX, curRowY, col1ValW, fieldH);
                 drawStudioLabel(L"Train ID", col2LabelX, col2ValX, curRowY);
-                if (pState->hEditBpId) SetWindowPos(pState->hEditBpId, NULL, col2ValX, curRowY, col2ValW, fieldH, SWP_NOZORDER | SWP_SHOWWINDOW | SWP_NOACTIVATE);
+                positionEditField(pState->hEditBpId, col2ValX, curRowY, col2ValW, fieldH);
 
                 curRowY += fieldH + rowGap;
 
                 // Row 2: Type / Power & Category
                 drawStudioLabel(L"Type / Power", col1LabelX, col1ValX, curRowY);
-                if (pState->hEditBpType) SetWindowPos(pState->hEditBpType, NULL, col1ValX, curRowY, col1ValW, fieldH, SWP_NOZORDER | SWP_SHOWWINDOW | SWP_NOACTIVATE);
+                positionEditField(pState->hEditBpType, col1ValX, curRowY, col1ValW, fieldH);
                 drawStudioLabel(L"Category", col2LabelX, col2ValX, curRowY);
-                if (pState->hEditBpCategory) SetWindowPos(pState->hEditBpCategory, NULL, col2ValX, curRowY, col2ValW, fieldH, SWP_NOZORDER | SWP_SHOWWINDOW | SWP_NOACTIVATE);
+                positionEditField(pState->hEditBpCategory, col2ValX, curRowY, col2ValW, fieldH);
 
                 curRowY += fieldH + rowGap;
 
                 // Row 3: Speed Limit & Performance Factor
                 drawStudioLabel(L"Speed Limit (km/h)", col1LabelX, col1ValX, curRowY);
-                if (pState->hEditBpSpeed) SetWindowPos(pState->hEditBpSpeed, NULL, col1ValX, curRowY, col1ValW, fieldH, SWP_NOZORDER | SWP_SHOWWINDOW | SWP_NOACTIVATE);
+                positionEditField(pState->hEditBpSpeed, col1ValX, curRowY, col1ValW, fieldH);
                 drawStudioLabel(L"Performance Factor (%)", col2LabelX, col2ValX, curRowY);
-                if (pState->hEditBpPerf) SetWindowPos(pState->hEditBpPerf, NULL, col2ValX, curRowY, col2ValW, fieldH, SWP_NOZORDER | SWP_SHOWWINDOW | SWP_NOACTIVATE);
+                positionEditField(pState->hEditBpPerf, col2ValX, curRowY, col2ValW, fieldH);
 
                 curRowY += fieldH + rowGap;
 
                 // Row 4: Description (Full row width)
                 int descValW = editorW - (cardPad * 2) - labelW - 8;
                 drawStudioLabel(L"Description", col1LabelX, col1ValX, curRowY);
-                if (pState->hEditBpDesc) SetWindowPos(pState->hEditBpDesc, NULL, col1ValX, curRowY, descValW, fieldH, SWP_NOZORDER | SWP_SHOWWINDOW | SWP_NOACTIVATE);
+                positionEditField(pState->hEditBpDesc, col1ValX, curRowY, descValW, fieldH);
 
                 edY += cardH + 16;
 
@@ -2159,17 +2221,32 @@ static LRESULT CALLBACK TrainConfigStudioWndProc(HWND hWnd, UINT uMsg, WPARAM wP
 
                 edY += 80;
 
-                // 5. Composition Pools Header & [+ Add Pool to Rake]
+                // 5. Composition Pools Header & Action Buttons ([Save], [Configure Bindings], [+ Add Pool to Rake])
                 SelectObject(hdcMem, pState->hFontBold);
                 SetTextColor(hdcMem, StudioTheme::TextPrimary);
-                RECT rcPoolHeader = { editorX, edY, editorX + 250, edY + 28 };
+                RECT rcPoolHeader = { editorX, edY, editorX + 230, edY + 28 };
                 DrawTextW(hdcMem, L"📦 Defined Composition Pools", -1, &rcPoolHeader, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
-                RECT rcBtnAddPool = { editorX + editorW - 160, edY - 2, editorX + editorW, edY + 28 };
+                int btnRightX = editorX + editorW;
+                RECT rcBtnAddPool = { btnRightX - 154, edY - 2, btnRightX, edY + 28 };
                 ClickControl ccAddPool = { ClickControl::BTN_ADD_POOL_TO_RAKE, rcBtnAddPool };
                 int idxAddPool = (int)pState->clickControls.size();
                 pState->clickControls.push_back(ccAddPool);
                 DrawModernBtn(hdcMem, rcBtnAddPool, L"Add Pool to Rake", pState->hoveredControlIdx == idxAddPool, pState->pressedControlIdx == idxAddPool, true, pState->hFontMain, pState->hFontIconSmall, L"\xE710");
+
+                btnRightX -= 162;
+                RECT rcBtnSwitch = { btnRightX - 210, edY - 2, btnRightX, edY + 28 };
+                ClickControl ccSwitch = { ClickControl::BTN_SWITCH_TO_BINDINGS, rcBtnSwitch };
+                int idxSwitch = (int)pState->clickControls.size();
+                pState->clickControls.push_back(ccSwitch);
+                DrawModernBtn(hdcMem, rcBtnSwitch, L"Configure Stock Bindings ➔", pState->hoveredControlIdx == idxSwitch, pState->pressedControlIdx == idxSwitch, false, pState->hFontMain, pState->hFontIconSmall, L"\xE71D");
+
+                btnRightX -= 218;
+                RECT rcBtnSave = { btnRightX - 180, edY - 2, btnRightX, edY + 28 };
+                ClickControl ccSave = { ClickControl::BTN_SAVE_BLUEPRINT, rcBtnSave };
+                int idxSave = (int)pState->clickControls.size();
+                pState->clickControls.push_back(ccSave);
+                DrawModernBtn(hdcMem, rcBtnSave, L"Save .train Blueprint", pState->hoveredControlIdx == idxSave, pState->pressedControlIdx == idxSave, true, pState->hFontMain, pState->hFontIconSmall, L"\xE74E");
 
                 edY += 36;
 
@@ -2348,14 +2425,44 @@ static LRESULT CALLBACK TrainConfigStudioWndProc(HWND hWnd, UINT uMsg, WPARAM wP
 
                 edY += 56;
 
-                // 6. Pool Rule Cards (Full Pool-Card Parity)
+                // 6. Dedicated Scrollable Pools Container Card
+                int poolsBoxH = (std::max)(360, h - edY - 12);
+                RECT rcPoolsBox = { editorX, edY, editorX + editorW - 10, edY + poolsBoxH };
+                pState->rcPoolsBoxLast = rcPoolsBox;
+                {
+                    HBRUSH hbrBox = CreateSolidBrush(RGB(22, 22, 26));
+                    HPEN hPenBox = CreatePen(PS_SOLID, 1, StudioTheme::CardBorder);
+                    HGDIOBJ holdBrB = SelectObject(hdcMem, hbrBox);
+                    HGDIOBJ holdPenB = SelectObject(hdcMem, hPenBox);
+                    RoundRect(hdcMem, rcPoolsBox.left, rcPoolsBox.top, rcPoolsBox.right, rcPoolsBox.bottom, 8, 8);
+                    SelectObject(hdcMem, holdBrB);
+                    SelectObject(hdcMem, holdPenB);
+                    DeleteObject(hbrBox);
+                    DeleteObject(hPenBox);
+                }
+
+                int poolsViewH = (std::max)(40, (int)(rcPoolsBox.bottom - rcPoolsBox.top - 12));
+                RECT rcPoolsScroll = { rcPoolsBox.right - 10, rcPoolsBox.top + 4, rcPoolsBox.right - 2, rcPoolsBox.bottom - 4 };
+                pState->m_editorScroll.SetBounds(rcPoolsScroll);
+                pState->m_editorScroll.SetRange(0, (std::max)(0, pState->totalEditorH - 1), poolsViewH);
+                pState->editorScrollY = pState->m_editorScroll.GetPos();
+
+                HRGN hRgnPoolsClip = CreateRectRgn(rcPoolsBox.left + 2, rcPoolsBox.top + 4, rcPoolsBox.right - 12, rcPoolsBox.bottom - 4);
+                SelectClipRgn(hdcMem, hRgnPoolsClip);
+
+                int poolsStartY = rcPoolsBox.top + 8;
+                edY = poolsStartY - pState->editorScrollY;
+                int poolCardX = rcPoolsBox.left + 8;
+                int poolCardW = (rcPoolsBox.right - 14) - poolCardX;
+
+                // Pool Rule Cards (Full Pool-Card Parity)
                 pState->bpPoolCardHits.clear();
                 for (size_t p = 0; p < pState->activeConfig.pools.size(); ++p)
                 {
                     const auto& pool = pState->activeConfig.pools[p];
                     bool isCollapsed = (pState->collapsedBlueprintPools.find((int)p) != pState->collapsedBlueprintPools.end());
                     int cardH = isCollapsed ? 34 : 76;
-                    RECT rcPoolCard = { editorX, edY, editorX + editorW, edY + cardH };
+                    RECT rcPoolCard = { poolCardX, edY, poolCardX + poolCardW, edY + cardH };
 
                     bool isHoverPool = (pState->draggingBpPoolIdx == (int)p);
                     COLORREF cBg = isHoverPool ? RGB(32, 40, 52) : PoolTheme::CardBackground;
@@ -2526,16 +2633,27 @@ static LRESULT CALLBACK TrainConfigStudioWndProc(HWND hWnd, UINT uMsg, WPARAM wP
                         DrawModernBtn(hdcMem, rcMaxInc, L"+", pState->hoveredControlIdx == idxMaxInc, pState->pressedControlIdx == idxMaxInc, false, pState->hFontSmall);
                         curX += 38;
 
-                        // Filter Tags Button (Spans the rest of the parameter row)
-                        int tagsW = (rcPoolCard.right - 14) - curX;
+                        // Filter Tags Button + Clear Tags Button
+                        int clearBtnW = pool.filterTag.empty() ? 0 : 28;
+                        int tagsRight = (rcPoolCard.right - 14) - (clearBtnW > 0 ? clearBtnW + 4 : 0);
+                        int tagsW = tagsRight - curX;
                         if (tagsW > 60)
                         {
-                            RECT rcTagsBtn = { curX, setY, rcPoolCard.right - 14, setY + 26 };
+                            RECT rcTagsBtn = { curX, setY, tagsRight, setY + 26 };
                             ClickControl ccTags = { ClickControl::BTN_POOL_EDIT, rcTagsBtn, (int)p, -1 };
                             int idxTags = (int)pState->clickControls.size();
                             pState->clickControls.push_back(ccTags);
                             std::wstring tText = pool.filterTag.empty() ? L"Tags: (None)" : (L"Tags: " + pool.filterTag);
                             DrawModernBtn(hdcMem, rcTagsBtn, tText.c_str(), pState->hoveredControlIdx == idxTags, pState->pressedControlIdx == idxTags, false, pState->hFontSmall, pState->hFontIconSmall, L"\xE8EC");
+
+                            if (!pool.filterTag.empty())
+                            {
+                                RECT rcClearTags = { tagsRight + 4, setY, rcPoolCard.right - 14, setY + 26 };
+                                ClickControl ccClear = { ClickControl::BTN_POOL_CLEAR_TAGS, rcClearTags, (int)p, -1 };
+                                int idxClear = (int)pState->clickControls.size();
+                                pState->clickControls.push_back(ccClear);
+                                DrawModernBtn(hdcMem, rcClearTags, L"\x2715", pState->hoveredControlIdx == idxClear, pState->pressedControlIdx == idxClear, false, pState->hFontSmall);
+                            }
                         }
                     }
 
@@ -2549,44 +2667,31 @@ static LRESULT CALLBACK TrainConfigStudioWndProc(HWND hWnd, UINT uMsg, WPARAM wP
 
                 // Bottom Actions: [💾 Save .train Blueprint], [➡️ Switch to Bindings Tab]
                 edY += 12;
-                RECT rcBtnSave = { editorX, edY, editorX + 210, edY + 36 };
-                ClickControl ccSave = { ClickControl::BTN_SAVE_BLUEPRINT, rcBtnSave };
-                int idxSave = (int)pState->clickControls.size();
-                pState->clickControls.push_back(ccSave);
-                DrawModernBtn(hdcMem, rcBtnSave, L"Save .train Blueprint", pState->hoveredControlIdx == idxSave, pState->pressedControlIdx == idxSave, true, pState->hFontBold, pState->hFontIcon, L"\xE74E");
+                pState->totalEditorH = (edY + pState->editorScrollY) - poolsStartY + 12;
 
-                RECT rcBtnSwitch = { editorX + 224, edY, editorX + 464, edY + 36 };
-                ClickControl ccSwitch = { ClickControl::BTN_SWITCH_TO_BINDINGS, rcBtnSwitch };
-                int idxSwitch = (int)pState->clickControls.size();
-                pState->clickControls.push_back(ccSwitch);
-                DrawModernBtn(hdcMem, rcBtnSwitch, L"Configure Stock Bindings ➔", pState->hoveredControlIdx == idxSwitch, pState->pressedControlIdx == idxSwitch, false, pState->hFontBold, pState->hFontIconSmall, L"\xE71D");
+                SelectClipRgn(hdcMem, hRgnEditorClip);
+                DeleteObject(hRgnPoolsClip);
 
-                pState->totalEditorH = (edY + pState->editorScrollY) - topY + 60;
+                pState->totalPageH = (rcPoolsBox.bottom + 12 + pState->pageScrollY) - topY;
             }
 
             SelectClipRgn(hdcMem, NULL);
             DeleteObject(hRgnEditorClip);
             pState->m_editorScroll.Paint(hdcMem, CLR_INVALID, PoolTheme::GutterBackground);
+            pState->m_pageScroll.Paint(hdcMem, CLR_INVALID, PoolTheme::GutterBackground);
         }
         else
         {
             // =========================================================================
             // TAB 1: ROLLING STOCK BINDINGS (.bindings)
             // =========================================================================
+            pState->ShowEditorFields(false);
 
             pState->ShowEditorFields(false);
 
-            int bindingsTop = topY + 1;
-            int bindingsH = h - bindingsTop;
-
-            RECT rcBindingsScroll = { w - 10, bindingsTop + 2, w - 2, h - 2 };
-            pState->m_bindingsScroll.SetBounds(rcBindingsScroll);
-            pState->m_bindingsScroll.SetRange(0, (std::max)(0, pState->totalBindingsH - 1), bindingsH);
-            pState->bindingsScrollY = pState->m_bindingsScroll.GetPos();
-
             int bndX = editorX;
             int bndW = editorW;
-            int bndY = topY + 16 - pState->bindingsScrollY;
+            int bndY = topY + 16;
 
             RECT rcBindingsClip = { bndX - 4, topY, w, h };
             HRGN hRgnBindingsClip = CreateRectRgn(rcBindingsClip.left, rcBindingsClip.top, rcBindingsClip.right, rcBindingsClip.bottom);
@@ -2612,7 +2717,7 @@ static LRESULT CALLBACK TrainConfigStudioWndProc(HWND hWnd, UINT uMsg, WPARAM wP
             else
             {
                 // Top Blueprint Header Card
-                RECT rcTopCard = { bndX, bndY, bndX + bndW, bndY + 76 };
+                RECT rcTopCard = { bndX, bndY, bndX + bndW, bndY + 84 };
                 HBRUSH hbrTop = CreateSolidBrush(StudioTheme::CardBg);
                 HPEN hPenTop = CreatePen(PS_SOLID, 1, StudioTheme::CardBorder);
                 SelectObject(hdcMem, hbrTop);
@@ -2637,15 +2742,72 @@ static LRESULT CALLBACK TrainConfigStudioWndProc(HWND hWnd, UINT uMsg, WPARAM wP
                 RECT rcTopPath = { bndX + 16, bndY + 50, bndX + bndW - 350, bndY + 68 };
                 DrawTextW(hdcMem, (L"Binding File: " + bindPath).c_str(), -1, &rcTopPath, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_PATH_ELLIPSIS);
 
-                // Top Buttons: [✨ Smart Match], [💾 Save Bindings], [📂 Open Folder]
+                // Top Buttons Row 1: [✨ Smart Match], [💾 Save Bindings], [📂 Open Folder]
                 int tbX = bndX + bndW - 340;
-                int tbBtnY = bndY + 22;
+                int tbBtnY = bndY + 10;
 
                 RECT rcSmart = { tbX, tbBtnY, tbX + 130, tbBtnY + 32 };
                 ClickControl ccSmart = { ClickControl::BTN_BIND_SMART_MATCH, rcSmart };
                 int idxSmart = (int)pState->clickControls.size();
                 pState->clickControls.push_back(ccSmart);
                 DrawModernBtn(hdcMem, rcSmart, L"Smart Match", pState->hoveredControlIdx == idxSmart, pState->pressedControlIdx == idxSmart, false, pState->hFontBold, pState->hFontIconSmall, L"\xE706");
+
+                // Top Buttons Row 2: Compact anti-aliased GDI+ pill toggle switch centered under Row 1 buttons (320px total width)
+                int muW = 136;
+                int muX = tbX + (320 - muW) / 2;
+                RECT rcMatchUntagged = { muX, tbBtnY + 40, muX + muW, tbBtnY + 62 };
+                ClickControl ccMU = { ClickControl::BTN_BIND_TOGGLE_MATCH_UNTAGGED, rcMatchUntagged };
+                int idxMU = (int)pState->clickControls.size();
+                pState->clickControls.push_back(ccMU);
+                {
+                    bool isOn = pState->matchUntaggedByName;
+                    bool isHov = (pState->hoveredControlIdx == idxMU);
+                    float t = pState->matchUntaggedAnim;
+                    if (t < 0.0f) t = 0.0f;
+                    if (t > 1.0f) t = 1.0f;
+
+                    int trackW = 34, trackH = 18;
+                    int trackY = rcMatchUntagged.top + (22 - trackH) / 2;
+                    RECT rcTrack = { rcMatchUntagged.left, trackY, rcMatchUntagged.left + trackW, trackY + trackH };
+
+                    Gdiplus::Graphics gfx(hdcMem);
+                    gfx.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+
+                    auto lerpByte = [](int a, int b, float f) -> BYTE {
+                        return (BYTE)(a + (b - a) * f + 0.5f);
+                    };
+
+                    int offR = isHov ? 58 : 44, offG = isHov ? 62 : 47, offB = isHov ? 72 : 56;
+                    int onR  = isHov ? 40 : 0,  onG  = isHov ? 155 : 122, onB  = isHov ? 255 : 204;
+                    Gdiplus::Color gpTrackFill(255, lerpByte(offR, onR, t), lerpByte(offG, onG, t), lerpByte(offB, onB, t));
+                    Gdiplus::Color gpTrackBorder(255, lerpByte(80, onR, t), lerpByte(84, onG, t), lerpByte(98, onB, t));
+
+                    Gdiplus::GraphicsPath pillPath;
+                    pillPath.AddArc((Gdiplus::REAL)rcTrack.left, (Gdiplus::REAL)rcTrack.top, (Gdiplus::REAL)trackH, (Gdiplus::REAL)trackH, 90.0f, 180.0f);
+                    pillPath.AddArc((Gdiplus::REAL)(rcTrack.right - trackH), (Gdiplus::REAL)rcTrack.top, (Gdiplus::REAL)trackH, (Gdiplus::REAL)trackH, 270.0f, 180.0f);
+                    pillPath.CloseFigure();
+
+                    Gdiplus::SolidBrush brTrack(gpTrackFill);
+                    Gdiplus::Pen penTrack(gpTrackBorder, 1.0f);
+                    gfx.FillPath(&brTrack, &pillPath);
+                    gfx.DrawPath(&penTrack, &pillPath);
+
+                    int thumbD = 12;
+                    Gdiplus::REAL thumbStart = (Gdiplus::REAL)(rcTrack.left + 3);
+                    Gdiplus::REAL thumbEnd   = (Gdiplus::REAL)(rcTrack.right - thumbD - 3);
+                    Gdiplus::REAL thumbX = thumbStart + t * (thumbEnd - thumbStart);
+                    Gdiplus::REAL thumbY = (Gdiplus::REAL)(rcTrack.top + (trackH - thumbD) / 2.0f);
+                    int thOffR = isHov ? 220 : 180, thOffG = isHov ? 224 : 185, thOffB = isHov ? 232 : 196;
+                    Gdiplus::Color gpThumb(255, lerpByte(thOffR, 255, t), lerpByte(thOffG, 255, t), lerpByte(thOffB, 255, t));
+                    Gdiplus::SolidBrush brThumb(gpThumb);
+                    gfx.FillEllipse(&brThumb, thumbX, thumbY, (Gdiplus::REAL)thumbD, (Gdiplus::REAL)thumbD);
+
+                    RECT rcMuTxt = { rcTrack.right + 8, rcMatchUntagged.top, rcMatchUntagged.right, rcMatchUntagged.bottom };
+                    SelectObject(hdcMem, pState->hFontSmall);
+                    SetTextColor(hdcMem, isOn || isHov ? StudioTheme::TextPrimary : StudioTheme::TextSecondary);
+                    DrawTextW(hdcMem, L"Match Untagged", -1, &rcMuTxt, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                }
+
                 tbX += 136;
 
                 RECT rcSaveB = { tbX, tbBtnY, tbX + 140, tbBtnY + 32 };
@@ -2661,7 +2823,35 @@ static LRESULT CALLBACK TrainConfigStudioWndProc(HWND hWnd, UINT uMsg, WPARAM wP
                 pState->clickControls.push_back(ccOpenB);
                 DrawModernBtn(hdcMem, rcOpenB, L"", pState->hoveredControlIdx == idxOpenB, pState->pressedControlIdx == idxOpenB, false, pState->hFontBold, pState->hFontIconSmall, L"\xE838");
 
-                bndY += 92;
+                bndY += 98;
+
+                // Dedicated Scrollable Pool Bindings Container Card
+                RECT rcBindingsBox = { bndX, bndY, bndX + bndW, (std::max)(bndY + 140, h - 12) };
+                {
+                    HBRUSH hbrBBox = CreateSolidBrush(RGB(22, 22, 26));
+                    HPEN hPenBBox = CreatePen(PS_SOLID, 1, StudioTheme::CardBorder);
+                    HGDIOBJ holdBrB = SelectObject(hdcMem, hbrBBox);
+                    HGDIOBJ holdPenB = SelectObject(hdcMem, hPenBBox);
+                    RoundRect(hdcMem, rcBindingsBox.left, rcBindingsBox.top, rcBindingsBox.right, rcBindingsBox.bottom, 8, 8);
+                    SelectObject(hdcMem, holdBrB);
+                    SelectObject(hdcMem, holdPenB);
+                    DeleteObject(hbrBBox);
+                    DeleteObject(hPenBBox);
+                }
+
+                int bindingsViewH = (std::max)(40, (int)(rcBindingsBox.bottom - rcBindingsBox.top - 12));
+                RECT rcBindingsScroll = { rcBindingsBox.right - 10, rcBindingsBox.top + 4, rcBindingsBox.right - 2, rcBindingsBox.bottom - 4 };
+                pState->m_bindingsScroll.SetBounds(rcBindingsScroll);
+                pState->m_bindingsScroll.SetRange(0, (std::max)(0, pState->totalBindingsH - 1), bindingsViewH);
+                pState->bindingsScrollY = pState->m_bindingsScroll.GetPos();
+
+                HRGN hRgnBindingsBoxClip = CreateRectRgn(rcBindingsBox.left + 2, rcBindingsBox.top + 4, rcBindingsBox.right - 12, rcBindingsBox.bottom - 4);
+                SelectClipRgn(hdcMem, hRgnBindingsBoxClip);
+
+                int bindingsStartY = rcBindingsBox.top + 8;
+                bndY = bindingsStartY - pState->bindingsScrollY;
+                int bndCardX = rcBindingsBox.left + 8;
+                int bndCardW = (rcBindingsBox.right - 14) - bndCardX;
 
                 // Pool Stock Allotment Cards
                 pState->bindingPoolCardHits.clear();
@@ -2677,9 +2867,9 @@ static LRESULT CALLBACK TrainConfigStudioWndProc(HWND hWnd, UINT uMsg, WPARAM wP
 
                     int chipH = 24;
                     int unitsAreaH = (unitCount == 0) ? 42 : (28 + ((unitCount + 1) / 2) * (chipH + 4) + 10);
-                    int cardH = isCollapsed ? 34 : (44 + unitsAreaH + 10);
+                    int cardH = isCollapsed ? 34 : (62 + unitsAreaH + 10);
 
-                    RECT rcCard = { bndX, bndY, bndX + bndW, bndY + cardH };
+                    RECT rcCard = { bndCardX, bndY, bndCardX + bndCardW, bndY + cardH };
 
                     bool isHoverPool = (pState->dragHoverPoolIdx == (int)p) || (pState->isUnitDragging && pState->unitDropTargetPool == (int)p);
                     COLORREF bg = isHoverPool ? RGB(32, 40, 52) : StudioTheme::CardBg;
@@ -2807,17 +2997,24 @@ static LRESULT CALLBACK TrainConfigStudioWndProc(HWND hWnd, UINT uMsg, WPARAM wP
                         DrawTextW(hdcMem, cntStr.c_str(), -1, &rcCount, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
                     }
 
-                    // Role & Tags Subtitle
+                    // Role Subtitle on Header Row
                     int roleLeft = rcPName.right + 12;
                     SetTextColor(hdcMem, RGB(96, 205, 255));
-                    RECT rcRole = { roleLeft, rcCard.top, hBtnR - 206, rcCard.top + 34 };
-                    std::wstring rTextP = L"Role: " + pool.role + L" • Tags: " + (pool.filterTag.empty() ? L"(Any)" : pool.filterTag);
+                    RECT rcRole = { roleLeft, rcCard.top, hBtnR - 78, rcCard.top + 34 };
+                    std::wstring rTextP = L"Role: " + pool.role;
                     DrawTextW(hdcMem, rTextP.c_str(), -1, &rcRole, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
 
                     if (!isCollapsed)
                     {
+                        // Dedicated Tags Row below Header
+                        SelectObject(hdcMem, pState->hFontSmall);
+                        SetTextColor(hdcMem, StudioTheme::TextSecondary);
+                        RECT rcTags = { rcCard.left + 16, rcCard.top + 36, rcCard.right - 16, rcCard.top + 54 };
+                        std::wstring tagsText = L"Tags: " + (pool.filterTag.empty() ? L"(None)" : pool.filterTag);
+                        DrawTextW(hdcMem, tagsText.c_str(), -1, &rcTags, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+
                         // Units Box Area (matching PoolManagerDlg style)
-                        int boxY = rcCard.top + 38;
+                        int boxY = rcCard.top + 56;
                         RECT rcUnitsBox = { rcCard.left + 14, boxY, rcCard.right - 14, boxY + unitsAreaH };
 
                         HBRUSH hbrUBox = CreateSolidBrush(PoolTheme::UnitsBoxBackground);
@@ -2931,7 +3128,10 @@ static LRESULT CALLBACK TrainConfigStudioWndProc(HWND hWnd, UINT uMsg, WPARAM wP
                     DrawSolidYellowDropIndicator(hdcMem, pState->rcUnitDropIndicator);
                 }
 
-                pState->totalBindingsH = (bndY + pState->bindingsScrollY) - topY + 60;
+                pState->totalBindingsH = (bndY + pState->bindingsScrollY) - bindingsStartY + 12;
+
+                SelectClipRgn(hdcMem, hRgnBindingsClip);
+                DeleteObject(hRgnBindingsBoxClip);
             }
 
             SelectClipRgn(hdcMem, NULL);
@@ -3020,11 +3220,14 @@ static LRESULT CALLBACK TrainConfigStudioWndProc(HWND hWnd, UINT uMsg, WPARAM wP
         if (pState)
         {
             bool rep1 = pState->m_sidebarScroll.OnMouseMove(pt, hWnd);
-            bool rep2 = (pState->activeTab == 0) ? pState->m_editorScroll.OnMouseMove(pt, hWnd) : pState->m_bindingsScroll.OnMouseMove(pt, hWnd);
+            bool rep2 = (pState->activeTab == 0) ? (pState->m_editorScroll.OnMouseMove(pt, hWnd) || pState->m_pageScroll.OnMouseMove(pt, hWnd)) : pState->m_bindingsScroll.OnMouseMove(pt, hWnd);
             if (rep1 || rep2)
             {
                 pState->sidebarScrollY = pState->m_sidebarScroll.GetPos();
-                if (pState->activeTab == 0) pState->editorScrollY = pState->m_editorScroll.GetPos();
+                if (pState->activeTab == 0) {
+                    pState->editorScrollY = pState->m_editorScroll.GetPos();
+                    pState->pageScrollY = pState->m_pageScroll.GetPos();
+                }
                 else pState->bindingsScrollY = pState->m_bindingsScroll.GetPos();
                 InvalidateRect(hWnd, NULL, FALSE);
             }
@@ -3282,6 +3485,7 @@ static LRESULT CALLBACK TrainConfigStudioWndProc(HWND hWnd, UINT uMsg, WPARAM wP
             if (pState->activeTab == 0)
             {
                 pState->m_editorScroll.OnMouseLeave(hWnd);
+                pState->m_pageScroll.OnMouseLeave(hWnd);
             }
             else
             {
@@ -3304,6 +3508,23 @@ static LRESULT CALLBACK TrainConfigStudioWndProc(HWND hWnd, UINT uMsg, WPARAM wP
 
     case WM_TIMER:
     {
+        if (wParam == 9003 && pState)
+        {
+            float target = pState->matchUntaggedByName ? 1.0f : 0.0f;
+            float diff = target - pState->matchUntaggedAnim;
+            if (fabsf(diff) <= 0.16f)
+            {
+                pState->matchUntaggedAnim = target;
+                KillTimer(hWnd, 9003);
+            }
+            else
+            {
+                pState->matchUntaggedAnim += (diff > 0.0f ? 0.16f : -0.16f);
+            }
+            InvalidateRect(hWnd, NULL, FALSE);
+            return 0;
+        }
+
         if (wParam == CustomScrollBar::TIMER_ANIM_ID && pState)
         {
             bool update = false;
@@ -3311,6 +3532,7 @@ static LRESULT CALLBACK TrainConfigStudioWndProc(HWND hWnd, UINT uMsg, WPARAM wP
             if (pState->activeTab == 0)
             {
                 update |= pState->m_editorScroll.OnTimer(hWnd);
+                update |= pState->m_pageScroll.OnTimer(hWnd);
             }
             else
             {
@@ -3360,6 +3582,12 @@ static LRESULT CALLBACK TrainConfigStudioWndProc(HWND hWnd, UINT uMsg, WPARAM wP
                 if (pState->m_editorScroll.OnLButtonDown(pt, hWnd))
                 {
                     pState->editorScrollY = pState->m_editorScroll.GetPos();
+                    InvalidateRect(hWnd, NULL, FALSE);
+                    return 0;
+                }
+                if (pState->m_pageScroll.OnLButtonDown(pt, hWnd))
+                {
+                    pState->pageScrollY = pState->m_pageScroll.GetPos();
                     InvalidateRect(hWnd, NULL, FALSE);
                     return 0;
                 }
@@ -3542,11 +3770,14 @@ static LRESULT CALLBACK TrainConfigStudioWndProc(HWND hWnd, UINT uMsg, WPARAM wP
         if (pState)
         {
             bool rep1 = pState->m_sidebarScroll.OnLButtonUp(pt, hWnd);
-            bool rep2 = (pState->activeTab == 0) ? pState->m_editorScroll.OnLButtonUp(pt, hWnd) : pState->m_bindingsScroll.OnLButtonUp(pt, hWnd);
+            bool rep2 = (pState->activeTab == 0) ? (pState->m_editorScroll.OnLButtonUp(pt, hWnd) || pState->m_pageScroll.OnLButtonUp(pt, hWnd)) : pState->m_bindingsScroll.OnLButtonUp(pt, hWnd);
             if (rep1 || rep2)
             {
                 pState->sidebarScrollY = pState->m_sidebarScroll.GetPos();
-                if (pState->activeTab == 0) pState->editorScrollY = pState->m_editorScroll.GetPos();
+                if (pState->activeTab == 0) {
+                    pState->editorScrollY = pState->m_editorScroll.GetPos();
+                    pState->pageScrollY = pState->m_pageScroll.GetPos();
+                }
                 else pState->bindingsScrollY = pState->m_bindingsScroll.GetPos();
                 InvalidateRect(hWnd, NULL, FALSE);
             }
@@ -4086,7 +4317,7 @@ static LRESULT CALLBACK TrainConfigStudioWndProc(HWND hWnd, UINT uMsg, WPARAM wP
                             p1.poolName = L"Lead_Locomotive";
                             p1.role = L"LeadLoco";
                             p1.unitType = L"Electric";
-                            p1.filterTag = L"WAP7, WAP4";
+                            p1.filterTag = L"";
                             p1.minCount = 1; p1.maxCount = 1;
                             cfg.pools.push_back(p1);
                             cfg.sequence.push_back(p1.poolName);
@@ -4095,7 +4326,7 @@ static LRESULT CALLBACK TrainConfigStudioWndProc(HWND hWnd, UINT uMsg, WPARAM wP
                             p2.poolName = L"Coaches";
                             p2.role = L"Passenger";
                             p2.unitType = L"Passenger";
-                            p2.filterTag = L"ICF_AC, LHB_AC";
+                            p2.filterTag = L"";
                             p2.minCount = 8; p2.maxCount = 16;
                             cfg.pools.push_back(p2);
                             cfg.sequence.push_back(p2.poolName);
@@ -4980,9 +5211,34 @@ static LRESULT CALLBACK TrainConfigStudioWndProc(HWND hWnd, UINT uMsg, WPARAM wP
                     }
                     break;
                 }
+                case ClickControl::BTN_POOL_CLEAR_TAGS:
+                {
+                    int p = ctrl.index;
+                    if (p >= 0 && p < (int)pState->activeConfig.pools.size())
+                    {
+                        pState->activeConfig.pools[p].filterTag.clear();
+                        if (!pState->activeConfig.filePath.empty())
+                        {
+                            TrainConfigManager::SaveTrainConfig(pState->activeConfig.filePath, pState->activeConfig);
+                        }
+                        InvalidateRect(hWnd, NULL, FALSE);
+                    }
+                    break;
+                }
+                case ClickControl::BTN_BIND_TOGGLE_MATCH_UNTAGGED:
+                {
+                    pState->matchUntaggedByName = !pState->matchUntaggedByName;
+                    SetTimer(hWnd, 9003, 16, NULL);
+                    InvalidateRect(hWnd, NULL, FALSE);
+                    break;
+                }
                 case ClickControl::BTN_BIND_SMART_MATCH:
                 {
-                    int added = AutoPopulateBlueprintBindings(pState->activeConfig, pState->activeBinding);
+                    int added = AutoPopulateBlueprintBindings(pState->activeConfig, pState->activeBinding, pState->matchUntaggedByName);
+                    pState->activeBinding.trainID = pState->activeConfig.id;
+                    pState->activeBinding.configName = pState->activeConfig.name;
+                    TrainConfigManager::SaveTrainBinding(pState->activeConfig, pState->activeBinding);
+                    pState->isDirtyBindings = false;
                     ShowModernMessageBox(hWnd, (L"Smart Match successfully allocated " + std::to_wstring(added) + L" matching rolling stock units across all pools!").c_str(), L"Smart Library Match", MB_OK | MB_ICONINFORMATION);
                     InvalidateRect(hWnd, NULL, FALSE);
                     break;
@@ -5526,8 +5782,16 @@ static LRESULT CALLBACK TrainConfigStudioWndProc(HWND hWnd, UINT uMsg, WPARAM wP
             {
                 if (pState->activeTab == 0)
                 {
-                    pState->m_editorScroll.OnMouseWheel(delta, 48, hWnd);
-                    pState->editorScrollY = pState->m_editorScroll.GetPos();
+                    if (PtInRect(&pState->rcPoolsBoxLast, pt) && pState->m_editorScroll.IsVisible())
+                    {
+                        pState->m_editorScroll.OnMouseWheel(delta, 48, hWnd);
+                        pState->editorScrollY = pState->m_editorScroll.GetPos();
+                    }
+                    else
+                    {
+                        pState->m_pageScroll.OnMouseWheel(delta, 48, hWnd);
+                        pState->pageScrollY = pState->m_pageScroll.GetPos();
+                    }
                 }
                 else
                 {
@@ -5558,6 +5822,11 @@ static LRESULT CALLBACK TrainConfigStudioWndProc(HWND hWnd, UINT uMsg, WPARAM wP
             SetWindowLongPtrW(hWnd, GWLP_USERDATA, 0);
         }
         g_hTrainConfigStudioDlg = NULL;
+        HWND hOwner = GetWindow(hWnd, GW_OWNER);
+        if (hOwner && IsWindow(hOwner) && IsWindowVisible(hOwner))
+        {
+            SetForegroundWindow(hOwner);
+        }
         return 0;
     }
 
@@ -5621,7 +5890,7 @@ void ShowTrainConfigStudioDialog(HWND hWndParent, int initialTab)
     int y = rcParent.top + (rcParent.bottom - rcParent.top - dlgH) / 2;
 
     HWND hDlg = CreateWindowExW(
-        WS_EX_APPWINDOW, szClassName, L"Train Config Studio",
+        0, szClassName, L"Train Config Studio",
         WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
         x, y, dlgW, dlgH,
         hWndParent, NULL, GetModuleHandleW(NULL), pState

@@ -317,7 +317,7 @@ namespace BatchConsistGenerator
 
             // Write .con file
             std::wstring displayName = spec.displayName.empty() ? safeFileName : spec.displayName;
-            if (ConsistWriter::SaveConsist(outPath, safeFileName, displayName, 120.0, 1.0, consistUnits))
+            if (ConsistWriter::SaveConsist(outPath, safeFileName, displayName, preset.maxSpeedKmph, preset.performance, consistUnits))
             {
                 outCreatedFiles.push_back(outPath);
             }

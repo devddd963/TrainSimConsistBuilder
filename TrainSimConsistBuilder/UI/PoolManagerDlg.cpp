@@ -357,9 +357,12 @@ struct WizardDlgState
     HFONT hFontIconSmall = NULL;
 
     CustomScrollBar m_vScroll;
+    CustomScrollBar m_catSidebarScroll;
 
     int scrollY = 0;
     int maxScrollY = 0;
+    int catSidebarScrollY = 0;
+    RECT rcCatSidebar = { 0 };
 
     int hoveredControlIdx = -1;
     int pressedControlIdx = -1;
@@ -879,6 +882,8 @@ static LRESULT CALLBACK WizardDlgProc(HWND hWnd, UINT uMsg, WPARAM wParam, LPARA
 
         pState->m_vScroll.SetOrientation(ScrollBarOrientation::Vertical);
         pState->m_vScroll.SetGutterColor(PoolTheme::GutterBackground);
+        pState->m_catSidebarScroll.SetOrientation(ScrollBarOrientation::Vertical);
+        pState->m_catSidebarScroll.SetGutterColor(RGB(24, 24, 28));
 
         RECT rcClient;
         GetClientRect(hWnd, &rcClient);
@@ -952,9 +957,19 @@ static LRESULT CALLBACK WizardDlgProc(HWND hWnd, UINT uMsg, WPARAM wParam, LPARA
     {
         if (wParam == CustomScrollBar::TIMER_ANIM_ID && pState)
         {
+            bool animRedraw = false;
             if (pState->m_vScroll.OnTimer(hWnd))
             {
                 pState->scrollY = pState->m_vScroll.GetPos();
+                animRedraw = true;
+            }
+            if (pState->activeTab == 1 && pState->m_catSidebarScroll.OnTimer(hWnd))
+            {
+                pState->catSidebarScrollY = pState->m_catSidebarScroll.GetPos();
+                animRedraw = true;
+            }
+            if (animRedraw)
+            {
                 InvalidateRect(hWnd, NULL, FALSE);
             }
             return 0;
@@ -1639,26 +1654,59 @@ static LRESULT CALLBACK WizardDlgProc(HWND hWnd, UINT uMsg, WPARAM wParam, LPARA
             DrawTextW(hmemDC, L"Curated stock groups organized by category for instant consist replacement & injection", -1, &rcSub, DT_LEFT | DT_TOP | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
 
             // -----------------------------------------------------------------
-            // 2. Category Filter Ribbon (Y = 112 to 150, Height = 38px)
+            // 2. Split-Pane Layout: Left Category Sidebar + Right Group Cards
             // -----------------------------------------------------------------
-            int catRibbonY = toolbarY + toolbarH + 1;
-            int catRibbonH = 38;
-            RECT rcCatRibbon = { 0, catRibbonY, w, catRibbonY + catRibbonH };
-            HBRUSH hbrCat = CreateSolidBrush(RGB(24, 24, 28));
-            FillRect(hmemDC, &rcCatRibbon, hbrCat);
-            DeleteObject(hbrCat);
+            int splitY = toolbarY + toolbarH + 1;
+            int footerH = 56;
+            int splitH = h - footerH - splitY;
+            int sidebarW = (w < 820) ? 200 : 240;
 
-            HPEN hPenCatDiv = CreatePen(PS_SOLID, 1, RGB(42, 42, 46));
-            SelectObject(hmemDC, hPenCatDiv);
-            MoveToEx(hmemDC, 0, catRibbonY + catRibbonH - 1, NULL);
-            LineTo(hmemDC, w, catRibbonY + catRibbonH - 1);
-            DeleteObject(hPenCatDiv);
+            pState->rcCatSidebar = { 0, splitY, sidebarW, splitY + splitH };
+            HBRUSH hbrSide = CreateSolidBrush(RGB(24, 24, 28));
+            FillRect(hmemDC, &pState->rcCatSidebar, hbrSide);
+            DeleteObject(hbrSide);
 
-            int pillX = 20;
-            int pillY = catRibbonY + 6;
-            int pillH = 24;
+            HPEN hPenSide = CreatePen(PS_SOLID, 1, RGB(42, 42, 46));
+            SelectObject(hmemDC, hPenSide);
+            MoveToEx(hmemDC, sidebarW, splitY, NULL);
+            LineTo(hmemDC, sidebarW, splitY + splitH);
+            DeleteObject(hPenSide);
 
-            // Individual Category Pills
+            // Sidebar Header: "CATEGORIES" + [+ Category]
+            int sideHdrH = 38;
+            RECT rcSideHdr = { 0, splitY, sidebarW, splitY + sideHdrH };
+            HPEN hPenSideHdr = CreatePen(PS_SOLID, 1, RGB(38, 38, 44));
+            SelectObject(hmemDC, hPenSideHdr);
+            MoveToEx(hmemDC, 0, splitY + sideHdrH - 1, NULL);
+            LineTo(hmemDC, sidebarW, splitY + sideHdrH - 1);
+            DeleteObject(hPenSideHdr);
+
+            SelectObject(hmemDC, pState->hFontBadge);
+            SetTextColor(hmemDC, textSecondary);
+            RECT rcSideLbl = { 14, splitY, sidebarW - 108, splitY + sideHdrH };
+            DrawTextW(hmemDC, L"CATEGORIES", -1, &rcSideLbl, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+
+            RECT rcAddCat = { sidebarW - 104, splitY + 7, sidebarW - 10, splitY + 31 };
+            ClickableControl ccAddCat = { ClickableControl::BTN_GROUP_CATEGORY_ADD, rcAddCat };
+            int idxAddCat = (int)pState->clickControls.size();
+            pState->clickControls.push_back(ccAddCat);
+            DrawModernButton(hmemDC, rcAddCat, L"Category", pState->hoveredControlIdx == idxAddCat, pState->pressedControlIdx == idxAddCat, false, pState->hFontSmall, pState->hFontIconSmall, L"\xE710");
+
+            // Scrollable Category List
+            int catListY = splitY + sideHdrH;
+            int catListH = (std::max)(1, splitH - sideHdrH);
+            int catRowH = 34;
+            int totalCatH = (int)allCategories.size() * catRowH + 12;
+
+            RECT rcCatScroll = { sidebarW - 12, catListY + 2, sidebarW - 2, catListY + catListH - 2 };
+            pState->m_catSidebarScroll.SetBounds(rcCatScroll);
+            pState->m_catSidebarScroll.SetRange(0, (std::max)(0, totalCatH - 1), catListH);
+            pState->catSidebarScrollY = pState->m_catSidebarScroll.GetPos();
+
+            HRGN hRgnSide = CreateRectRgn(0, catListY, sidebarW - 1, catListY + catListH);
+            SelectClipRgn(hmemDC, hRgnSide);
+
+            int curCatY = catListY + 6 - pState->catSidebarScrollY;
             for (const auto& catName : allCategories)
             {
                 int catCount = 0;
@@ -1667,63 +1715,84 @@ static LRESULT CALLBACK WizardDlgProc(HWND hWnd, UINT uMsg, WPARAM wParam, LPARA
                     if (_wcsicmp(grp.category.c_str(), catName.c_str()) == 0) catCount++;
                 }
 
-                std::wstring catPillText = catName + L" (" + std::to_wstring(catCount) + L")";
-                SelectObject(hmemDC, pState->hFontSmall);
-                SIZE catSz = { 0 };
-                GetTextExtentPoint32W(hmemDC, catPillText.c_str(), (int)catPillText.length(), &catSz);
-                int catPillW = catSz.cx + 20;
-                if (pillX + catPillW > w - 130) break; // Leave room for + Category button
-
                 bool isCatActive = (_wcsicmp(pState->selectedCategoryFilter.c_str(), catName.c_str()) == 0);
-                RECT rcCatPill = { pillX, pillY, pillX + catPillW, pillY + pillH };
+                RECT rcRow = { 8, curCatY, sidebarW - 14, curCatY + catRowH - 2 };
 
-                ClickableControl ccCatPill = { ClickableControl::BTN_GROUP_CATEGORY_PILL, rcCatPill, -1, -1, catName };
-                int idxCatPill = (int)pState->clickControls.size();
-                pState->clickControls.push_back(ccCatPill);
-                DrawModernButton(hmemDC, rcCatPill, catPillText.c_str(), pState->hoveredControlIdx == idxCatPill, pState->pressedControlIdx == idxCatPill, isCatActive, isCatActive ? pState->hFontMainBold : pState->hFontSmall);
-                pillX += catPillW + 4;
+                if (rcRow.bottom >= catListY && rcRow.top <= catListY + catListH)
+                {
+                    ClickableControl ccCatPill = { ClickableControl::BTN_GROUP_CATEGORY_PILL, rcRow, -1, -1, catName };
+                    int idxCatPill = (int)pState->clickControls.size();
+                    pState->clickControls.push_back(ccCatPill);
 
-                // For active categories, render a small inline [✕] delete button
-                if (isCatActive)
-                {
-                    RECT rcDelCat = { pillX, pillY, pillX + 22, pillY + pillH };
-                    ClickableControl ccDelCat = { ClickableControl::BTN_GROUP_CATEGORY_DEL, rcDelCat, -1, -1, catName };
-                    int idxDelCat = (int)pState->clickControls.size();
-                    pState->clickControls.push_back(ccDelCat);
-                    DrawModernButton(hmemDC, rcDelCat, L"✕", pState->hoveredControlIdx == idxDelCat, pState->pressedControlIdx == idxDelCat, false, pState->hFontBadge);
-                    pillX += 26;
+                    bool isRowHov = (pState->hoveredControlIdx == idxCatPill);
+                    COLORREF rowBg = isCatActive ? RGB(30, 58, 96) : (isRowHov ? RGB(34, 36, 44) : RGB(24, 24, 28));
+                    if (isCatActive || isRowHov)
+                    {
+                        HBRUSH hbrRow = CreateSolidBrush(rowBg);
+                        HPEN hpenRow = CreatePen(PS_SOLID, 1, isCatActive ? accentCol : RGB(46, 48, 56));
+                        SelectObject(hmemDC, hbrRow);
+                        SelectObject(hmemDC, hpenRow);
+                        RoundRect(hmemDC, rcRow.left, rcRow.top, rcRow.right, rcRow.bottom, 6, 6);
+                        DeleteObject(hbrRow);
+                        DeleteObject(hpenRow);
+                    }
+
+                    if (isCatActive)
+                    {
+                        RECT rcBar = { rcRow.left + 1, rcRow.top + 5, rcRow.left + 4, rcRow.bottom - 5 };
+                        HBRUSH hbrBar = CreateSolidBrush(accentCol);
+                        FillRect(hmemDC, &rcBar, hbrBar);
+                        DeleteObject(hbrBar);
+                    }
+
+                    // Folder/Tag icon
+                    SelectObject(hmemDC, pState->hFontIconSmall);
+                    SetTextColor(hmemDC, isCatActive ? accentCol : textSecondary);
+                    RECT rcRowIcon = { rcRow.left + 10, rcRow.top, rcRow.left + 26, rcRow.bottom };
+                    DrawTextW(hmemDC, L"\xE8D7", -1, &rcRowIcon, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+
+                    // Right-aligned delete [✕] on active category + count badge
+                    int rightEdge = rcRow.right - 6;
+                    if (isCatActive)
+                    {
+                        RECT rcDelCat = { rightEdge - 20, rcRow.top + 5, rightEdge, rcRow.bottom - 5 };
+                        ClickableControl ccDelCat = { ClickableControl::BTN_GROUP_CATEGORY_DEL, rcDelCat, -1, -1, catName };
+                        int idxDelCat = (int)pState->clickControls.size();
+                        pState->clickControls.push_back(ccDelCat);
+                        DrawModernButton(hmemDC, rcDelCat, L"✕", pState->hoveredControlIdx == idxDelCat, pState->pressedControlIdx == idxDelCat, false, pState->hFontBadge);
+                        rightEdge -= 24;
+                    }
+
+                    std::wstring cntStr = std::to_wstring(catCount);
+                    RECT rcCnt = { rightEdge - 26, rcRow.top + 6, rightEdge, rcRow.bottom - 6 };
+                    HBRUSH hbrCnt = CreateSolidBrush(isCatActive ? RGB(20, 42, 72) : RGB(36, 38, 46));
+                    FillRect(hmemDC, &rcCnt, hbrCnt);
+                    DeleteObject(hbrCnt);
+                    SelectObject(hmemDC, pState->hFontBadge);
+                    SetTextColor(hmemDC, isCatActive ? textPrimary : textSecondary);
+                    DrawTextW(hmemDC, cntStr.c_str(), -1, &rcCnt, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+
+                    // Category name
+                    SelectObject(hmemDC, isCatActive ? pState->hFontMainBold : pState->hFontSmall);
+                    SetTextColor(hmemDC, isCatActive ? textPrimary : RGB(210, 214, 224));
+                    RECT rcCatName = { rcRow.left + 28, rcRow.top, rcCnt.left - 6, rcRow.bottom };
+                    DrawTextW(hmemDC, catName.c_str(), -1, &rcCatName, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
                 }
-                else
-                {
-                    pillX += 4;
-                }
+
+                curCatY += catRowH;
             }
 
-            // [+ Add Category] Button at the end of ribbon (only shown when categories exist)
-            if (!allCategories.empty())
-            {
-                std::wstring addCatText = L"Add Category";
-                SelectObject(hmemDC, pState->hFontSmall);
-                SIZE addCatSz = { 0 };
-                GetTextExtentPoint32W(hmemDC, addCatText.c_str(), (int)addCatText.length(), &addCatSz);
-                int addCatW = addCatSz.cx + 28;
-                if (pillX + addCatW <= w - 20)
-                {
-                    RECT rcAddCat = { pillX, pillY, pillX + addCatW, pillY + pillH };
-                    ClickableControl ccAddCat = { ClickableControl::BTN_GROUP_CATEGORY_ADD, rcAddCat };
-                    int idxAddCat = (int)pState->clickControls.size();
-                    pState->clickControls.push_back(ccAddCat);
-                    DrawModernButton(hmemDC, rcAddCat, addCatText.c_str(), pState->hoveredControlIdx == idxAddCat, pState->pressedControlIdx == idxAddCat, false, pState->hFontSmall, pState->hFontIconSmall, L"\xE710");
-                }
-            }
+            SelectClipRgn(hmemDC, NULL);
+            DeleteObject(hRgnSide);
 
             // -----------------------------------------------------------------
-            // 3. Scrollable Content Area: Group Cards
+            // 3. Right Scrollable Content Area: Group Cards
             // -----------------------------------------------------------------
-            int contentY = catRibbonY + catRibbonH + 1;
-            int footerH = 56;
-            int contentH = h - footerH - contentY;
-            RECT rcContentClip = { 0, contentY, w - 1, contentY + contentH };
+            int rightX = sidebarW + 1;
+            int rightW = w - rightX;
+            int contentY = splitY;
+            int contentH = splitH;
+            RECT rcContentClip = { rightX, contentY, w - 1, contentY + contentH };
 
             // Determine visible group indices based on active category filter
             std::vector<size_t> visibleGroupIndices;
@@ -1766,8 +1835,8 @@ static LRESULT CALLBACK WizardDlgProc(HWND hWnd, UINT uMsg, WPARAM wParam, LPARA
             SelectClipRgn(hmemDC, hRgnClip);
 
             int cardY = contentY - pState->scrollY + 8;
-            int cardMargin = 20;
-            int cardW = w - (cardMargin * 2) - 14;
+            int cardMargin = rightX + 20;
+            int cardW = rightW - 40 - 14;
 
             if (allCategories.empty())
             {
@@ -2189,8 +2258,12 @@ static LRESULT CALLBACK WizardDlgProc(HWND hWnd, UINT uMsg, WPARAM wParam, LPARA
             DrawModernButton(hmemDC, rcClose, L"Close", pState->hoveredControlIdx == idxClose, pState->pressedControlIdx == idxClose, false, pState->hFontMain);
         }
 
-        // Draw Vertical Scrollbar
+        // Draw Vertical Scrollbar(s)
         pState->m_vScroll.Paint(hmemDC);
+        if (pState->activeTab == 1)
+        {
+            pState->m_catSidebarScroll.Paint(hmemDC);
+        }
 
         BitBlt(hdc, 0, 0, w, h, hmemDC, 0, 0, SRCCOPY);
         SelectObject(hmemDC, holdBm);
@@ -2218,8 +2291,13 @@ static LRESULT CALLBACK WizardDlgProc(HWND hWnd, UINT uMsg, WPARAM wParam, LPARA
             pState->scrollY = pState->m_vScroll.GetPos();
             InvalidateRect(hWnd, NULL, FALSE);
         }
+        if (pState->activeTab == 1 && pState->m_catSidebarScroll.OnMouseMove(pt, hWnd))
+        {
+            pState->catSidebarScrollY = pState->m_catSidebarScroll.GetPos();
+            InvalidateRect(hWnd, NULL, FALSE);
+        }
 
-        if (pState->m_vScroll.IsDragging())
+        if (pState->m_vScroll.IsDragging() || (pState->activeTab == 1 && pState->m_catSidebarScroll.IsDragging()))
         {
             return 0;
         }
@@ -2487,7 +2565,7 @@ static LRESULT CALLBACK WizardDlgProc(HWND hWnd, UINT uMsg, WPARAM wParam, LPARA
 
     case WM_MOUSELEAVE:
     {
-        if (pState && pState->m_vScroll.OnMouseLeave(hWnd))
+        if (pState && (pState->m_vScroll.OnMouseLeave(hWnd) || (pState->activeTab == 1 && pState->m_catSidebarScroll.OnMouseLeave(hWnd))))
         {
             InvalidateRect(hWnd, NULL, FALSE);
         }
@@ -2509,8 +2587,18 @@ static LRESULT CALLBACK WizardDlgProc(HWND hWnd, UINT uMsg, WPARAM wParam, LPARA
             if (lines == WHEEL_PAGESCROLL) lines = 10;
             int scrollStep = (int)lines * 16; // Typically 48px per standard wheel notch
 
-            pState->m_vScroll.OnMouseWheel(delta, scrollStep, hWnd);
-            pState->scrollY = pState->m_vScroll.GetPos();
+            POINT ptScreen = { GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
+            ScreenToClient(hWnd, &ptScreen);
+            if (pState->activeTab == 1 && PtInRect(&pState->rcCatSidebar, ptScreen))
+            {
+                pState->m_catSidebarScroll.OnMouseWheel(delta, scrollStep, hWnd);
+                pState->catSidebarScrollY = pState->m_catSidebarScroll.GetPos();
+            }
+            else
+            {
+                pState->m_vScroll.OnMouseWheel(delta, scrollStep, hWnd);
+                pState->scrollY = pState->m_vScroll.GetPos();
+            }
             InvalidateRect(hWnd, NULL, FALSE);
             return 0;
         }
@@ -2524,6 +2612,12 @@ static LRESULT CALLBACK WizardDlgProc(HWND hWnd, UINT uMsg, WPARAM wParam, LPARA
         if (pState && pState->m_vScroll.OnLButtonDown(pt, hWnd))
         {
             pState->scrollY = pState->m_vScroll.GetPos();
+            InvalidateRect(hWnd, NULL, FALSE);
+            return 0;
+        }
+        if (pState && pState->activeTab == 1 && pState->m_catSidebarScroll.OnLButtonDown(pt, hWnd))
+        {
+            pState->catSidebarScrollY = pState->m_catSidebarScroll.GetPos();
             InvalidateRect(hWnd, NULL, FALSE);
             return 0;
         }
@@ -2654,6 +2748,12 @@ static LRESULT CALLBACK WizardDlgProc(HWND hWnd, UINT uMsg, WPARAM wParam, LPARA
         if (pState && pState->m_vScroll.OnLButtonUp(pt, hWnd))
         {
             pState->scrollY = pState->m_vScroll.GetPos();
+            InvalidateRect(hWnd, NULL, FALSE);
+            return 0;
+        }
+        if (pState && pState->activeTab == 1 && pState->m_catSidebarScroll.OnLButtonUp(pt, hWnd))
+        {
+            pState->catSidebarScrollY = pState->m_catSidebarScroll.GetPos();
             InvalidateRect(hWnd, NULL, FALSE);
             return 0;
         }

@@ -8,8 +8,12 @@ void ModernEdit_Attach(
     bool isNumericOnly = false,
     bool isCentered = true,
     bool allowDecimals = true,
-    bool notifyParentOnEnter = false
+    bool notifyParentOnEnter = false,
+    bool isSearchBox = false
 );
+
+// Attaches standard Windows text-editing hotkeys (Ctrl+A, Ctrl+Z/Y, Ctrl+Backspace/Delete) without altering custom painting
+void ModernEdit_AttachTextHotkeys(HWND hEdit);
 
 // Call from parent WM_CTLCOLOREDIT to get the cohesive dark background matching hover and focus states
 LRESULT ModernEdit_OnCtlColor(HDC hdcEdit, HWND hEdit);

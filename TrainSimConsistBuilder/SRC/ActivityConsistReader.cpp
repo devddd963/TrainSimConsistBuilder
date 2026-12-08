@@ -431,28 +431,8 @@ namespace ActivityConsistReader {
                     }
                     uPath = altPath;
                 }
-
-                if (StockSpecReader::IsStockCorrupted(uPath))
-                {
-                    con.hasCorruptedStock = true;
-                    continue;
-                }
-
-                StockSpecReader::StockSpec spec = StockSpecReader::ReadFullSpec(uPath, basePath);
-                if (spec.isCorruptedStock)
-                {
-                    con.hasCorruptedStock = true;
-                }
-                else if (!spec.mainShapeFile.empty() && !spec.shapeExistsOnDisk)
-                {
-                    con.hasMissingShape = true;
-                }
-                else if (spec.shapeExistsOnDisk && !spec.fullShapePath.empty() && ShapeReader::IsShapeCorrupted(spec.fullShapePath))
-                {
-                    con.hasCorruptedShape = true;
-                }
             }
-            if (con.hasMissingStock || con.hasCorruptedStock || con.hasMissingShape || con.hasCorruptedShape)
+            if (con.hasMissingStock)
             {
                 con.isBroken = true;
             }

@@ -128,6 +128,8 @@ namespace StockSpecReader
         bool isValid = false;
         bool fileExistsOnDisk = true;
         bool isCorruptedStock = false;
+        bool hasOpenRailsOverride = false;
+        std::wstring openRailsOverridePath;
 
         // Helper calculations
         float GetCouplerZeroLengthM() const

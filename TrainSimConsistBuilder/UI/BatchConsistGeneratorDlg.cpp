@@ -630,6 +630,7 @@ static PoolManager::PoolPreset GetEffectivePreset(const ExportDialogState* pStat
             PoolManager::PoolPreset bpPreset;
 
             TrainConfigManager::BuildPresetFromConfigAndBinding(cfg, binding, bpPreset);
+            bpPreset.maxSpeedKmph = (cfg.maxSpeedKmph > 0.0) ? cfg.maxSpeedKmph : 163.103;
 
             std::vector<PoolManager::ConsistPool> filtered;
 
@@ -748,6 +749,7 @@ static std::vector<PoolManager::PoolPreset> GetEffectivePresetsList(const Export
             PoolManager::PoolPreset bpPreset;
 
             TrainConfigManager::BuildPresetFromConfigAndBinding(cfg, binding, bpPreset);
+            bpPreset.maxSpeedKmph = (cfg.maxSpeedKmph > 0.0) ? cfg.maxSpeedKmph : 163.103;
 
             if (!bpPreset.pools.empty())
 
@@ -1040,6 +1042,7 @@ static void ShowPresetDropdown(HWND hWnd, ExportDialogState* pState, const RECT&
                     PoolManager::PoolPreset bpPreset;
 
                     TrainConfigManager::BuildPresetFromConfigAndBinding(cfg, binding, bpPreset);
+            bpPreset.maxSpeedKmph = (cfg.maxSpeedKmph > 0.0) ? cfg.maxSpeedKmph : 163.103;
 
                     totalPoolsInBranch += (int)bpPreset.pools.size();
 
@@ -1094,6 +1097,7 @@ static void ShowPresetDropdown(HWND hWnd, ExportDialogState* pState, const RECT&
                     PoolManager::PoolPreset bpPreset;
 
                     TrainConfigManager::BuildPresetFromConfigAndBinding(cfg, binding, bpPreset);
+            bpPreset.maxSpeedKmph = (cfg.maxSpeedKmph > 0.0) ? cfg.maxSpeedKmph : 163.103;
 
 
 
@@ -2712,12 +2716,6 @@ static LRESULT CALLBACK ExportDlgProc(HWND hWnd, UINT uMsg, WPARAM wParam, LPARA
                         pState->isConfirmed = true;
 
                         pState->createdFiles = createdFiles;
-
-
-
-                        // Trigger rescan of consists in main app
-
-                        TriggerAppConsistsRescan();
 
 
 

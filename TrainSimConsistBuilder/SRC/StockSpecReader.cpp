@@ -1668,7 +1668,46 @@ namespace StockSpecReader
     StockSpec ReadFullSpec(const std::wstring& filePath, const std::wstring& trainsetBasePath)
     {
         StockSpec spec;
-        bool ok = SafeExecuteParseStockInternal(filePath, trainsetBasePath, spec);
+        std::wstring targetPath = filePath;
+        std::wstring orOverridePath;
+        bool hasOrOverride = false;
+
+        // OpenRails Specification: Check for <StockFolder>\OpenRails\<Unit>.eng|.wag override
+        size_t slashPos = filePath.find_last_of(L"\\/");
+        if (slashPos != std::wstring::npos)
+        {
+            std::wstring parentDir = filePath.substr(0, slashPos);
+            std::wstring fileName = filePath.substr(slashPos + 1);
+            std::wstring candidateOr = parentDir + L"\\OpenRails\\" + fileName;
+            DWORD orAttr = GetFileAttributesW(candidateOr.c_str());
+            if (orAttr != INVALID_FILE_ATTRIBUTES && !(orAttr & FILE_ATTRIBUTE_DIRECTORY))
+            {
+                hasOrOverride = true;
+                orOverridePath = candidateOr;
+                targetPath = candidateOr;
+            }
+        }
+
+        bool ok = SafeExecuteParseStockInternal(targetPath, trainsetBasePath, spec);
+        if (ok && hasOrOverride)
+        {
+            spec.hasOpenRailsOverride = true;
+            spec.openRailsOverridePath = orOverridePath;
+            spec.filePath = filePath; // Preserve canonical stock path
+
+            // If shape wasn't found inside OpenRails\, resolve it in the parent stock folder
+            if (!spec.shapeExistsOnDisk && !spec.mainShapeFile.empty() && slashPos != std::wstring::npos)
+            {
+                std::wstring parentDir = filePath.substr(0, slashPos);
+                std::wstring parentShape = parentDir + L"\\" + spec.mainShapeFile;
+                DWORD shAttr = GetFileAttributesW(parentShape.c_str());
+                if (shAttr != INVALID_FILE_ATTRIBUTES && !(shAttr & FILE_ATTRIBUTE_DIRECTORY))
+                {
+                    spec.shapeExistsOnDisk = true;
+                    spec.fullShapePath = parentShape;
+                }
+            }
+        }
         if (!ok)
         {
             LOG_ERROR("StockSpecReader: Hardware exception/access violation intercepted while parsing stock '%ls'", filePath.c_str());

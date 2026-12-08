@@ -4,6 +4,8 @@
 #include <dwmapi.h>
 #include <windowsx.h>
 #include <string>
+#include <vector>
+#include <cwctype>
 #include <gdiplus.h>
 
 #pragma comment(lib, "dwmapi.lib")
@@ -68,12 +70,68 @@ static void AddRoundedRectPath(Gdiplus::GraphicsPath& path, Gdiplus::RectF rc, G
 static HWND s_hFocusedEdit = NULL;
 static HWND s_hHoveredEdit = NULL;
 
+struct ModernEditTextSnapshot {
+    std::wstring text;
+    DWORD sel = 0;
+};
+
 struct ModernEditData {
     bool isNumericOnly = false;
     bool allowDecimals = true;
     bool isCentered = true;
     bool notifyParentOnEnter = false;
+    bool isSearchBox = false;
+    bool isHoveringClear = false;
+    std::vector<ModernEditTextSnapshot> undoStack;
+    std::vector<ModernEditTextSnapshot> redoStack;
+    bool isApplyingUndoRedo = false;
 };
+
+static ModernEditTextSnapshot CaptureEditSnapshot(HWND hWnd)
+{
+    ModernEditTextSnapshot snap;
+    int len = GetWindowTextLengthW(hWnd);
+    if (len > 0)
+    {
+        snap.text.resize(len + 1);
+        int copied = GetWindowTextW(hWnd, &snap.text[0], len + 1);
+        snap.text.resize(copied);
+    }
+    snap.sel = (DWORD)SendMessageW(hWnd, EM_GETSEL, 0, 0);
+    return snap;
+}
+
+static void RecordEditSnapshot(HWND hWnd, ModernEditData* pData)
+{
+    if (!pData || pData->isApplyingUndoRedo) return;
+    ModernEditTextSnapshot snap = CaptureEditSnapshot(hWnd);
+    if (!pData->undoStack.empty() && pData->undoStack.back().text == snap.text)
+    {
+        pData->undoStack.back().sel = snap.sel;
+        return;
+    }
+    pData->undoStack.push_back(std::move(snap));
+    if (pData->undoStack.size() > 100)
+    {
+        pData->undoStack.erase(pData->undoStack.begin());
+    }
+    pData->redoStack.clear();
+}
+
+static void ApplyEditSnapshot(HWND hWnd, ModernEditData* pData, const ModernEditTextSnapshot& snap)
+{
+    if (!pData) return;
+    pData->isApplyingUndoRedo = true;
+    SetWindowTextW(hWnd, snap.text.c_str());
+    SendMessageW(hWnd, EM_SETSEL, LOWORD(snap.sel), HIWORD(snap.sel));
+    HWND hParent = GetParent(hWnd);
+    if (hParent)
+    {
+        SendMessageW(hParent, WM_COMMAND, MAKEWPARAM(GetDlgCtrlID(hWnd), EN_CHANGE), (LPARAM)hWnd);
+    }
+    pData->isApplyingUndoRedo = false;
+    InvalidateRect(hWnd, NULL, FALSE);
+}
 
 // Dynamically calculate vertical center offset based on active font metrics (exact Editor Workspace formula)
 static void ApplyModernEditVerticalCenter(HWND hWnd, bool updateNow = true)
@@ -103,8 +161,139 @@ static void ApplyModernEditVerticalCenter(HWND hWnd, bool updateNow = true)
 
     // Center capital glyphs / numbers vertically within control height
     int topPad = (h > tm.tmHeight) ? ((h - tm.tmHeight + 1) / 2) : 0;
-    RECT rcFmt = { 6, topPad, w - 6, h };
+    ModernEditData* pData = (ModernEditData*)GetPropW(hWnd, L"TSCB_ModernEditData");
+    int rightPad = (pData && pData->isSearchBox) ? 26 : 6;
+    RECT rcFmt = { 6, topPad, (std::max)(12, w - rightPad), h };
     SendMessageW(hWnd, updateNow ? EM_SETRECT : EM_SETRECTNP, 0, (LPARAM)&rcFmt);
+}
+
+static bool HandleModernEditTextHotkeys(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lParam, ModernEditData* pData, LRESULT& outResult)
+{
+    switch (uMsg)
+    {
+    case WM_SETTEXT:
+    {
+        outResult = DefSubclassProc(hWnd, uMsg, wParam, lParam);
+        if (pData && !pData->isApplyingUndoRedo)
+        {
+            pData->undoStack.clear();
+            pData->redoStack.clear();
+            pData->undoStack.push_back(CaptureEditSnapshot(hWnd));
+        }
+        InvalidateRect(hWnd, NULL, FALSE);
+        return true;
+    }
+
+    case WM_KEYDOWN:
+    {
+        bool bCtrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+        if (bCtrl)
+        {
+            if (wParam == 'A' || wParam == 'a')
+            {
+                SendMessageW(hWnd, EM_SETSEL, 0, -1);
+                InvalidateRect(hWnd, NULL, FALSE);
+                outResult = 0;
+                return true;
+            }
+            if ((wParam == 'Z' || wParam == 'z') && pData)
+            {
+                if (pData->undoStack.size() > 1)
+                {
+                    pData->redoStack.push_back(pData->undoStack.back());
+                    pData->undoStack.pop_back();
+                    ApplyEditSnapshot(hWnd, pData, pData->undoStack.back());
+                }
+                outResult = 0;
+                return true;
+            }
+            if ((wParam == 'Y' || wParam == 'y') && pData)
+            {
+                if (!pData->redoStack.empty())
+                {
+                    ModernEditTextSnapshot snap = pData->redoStack.back();
+                    pData->redoStack.pop_back();
+                    pData->undoStack.push_back(snap);
+                    ApplyEditSnapshot(hWnd, pData, snap);
+                }
+                outResult = 0;
+                return true;
+            }
+            if (wParam == VK_BACK)
+            {
+                if (pData) RecordEditSnapshot(hWnd, pData);
+                ModernEditTextSnapshot cur = CaptureEditSnapshot(hWnd);
+                int selStart = (int)LOWORD(cur.sel);
+                int selEnd = (int)HIWORD(cur.sel);
+                if (selStart != selEnd)
+                {
+                    SendMessageW(hWnd, EM_REPLACESEL, TRUE, (LPARAM)L"");
+                }
+                else if (selStart > 0 && selStart <= (int)cur.text.size())
+                {
+                    int pos = selStart;
+                    while (pos > 0 && iswspace(cur.text[pos - 1])) pos--;
+                    while (pos > 0 && (iswalnum(cur.text[pos - 1]) || cur.text[pos - 1] == L'_')) pos--;
+                    if (pos == selStart && pos > 0) pos--;
+                    SendMessageW(hWnd, EM_SETSEL, pos, selStart);
+                    SendMessageW(hWnd, EM_REPLACESEL, TRUE, (LPARAM)L"");
+                }
+                if (pData) RecordEditSnapshot(hWnd, pData);
+                InvalidateRect(hWnd, NULL, FALSE);
+                outResult = 0;
+                return true;
+            }
+            if (wParam == VK_DELETE)
+            {
+                if (pData) RecordEditSnapshot(hWnd, pData);
+                ModernEditTextSnapshot cur = CaptureEditSnapshot(hWnd);
+                int selStart = (int)LOWORD(cur.sel);
+                int selEnd = (int)HIWORD(cur.sel);
+                if (selStart != selEnd)
+                {
+                    SendMessageW(hWnd, EM_REPLACESEL, TRUE, (LPARAM)L"");
+                }
+                else if (selEnd >= 0 && selEnd < (int)cur.text.size())
+                {
+                    int pos = selEnd;
+                    int len = (int)cur.text.size();
+                    while (pos < len && (iswalnum(cur.text[pos]) || cur.text[pos] == L'_')) pos++;
+                    while (pos < len && iswspace(cur.text[pos])) pos++;
+                    if (pos == selEnd && pos < len) pos++;
+                    SendMessageW(hWnd, EM_SETSEL, selEnd, pos);
+                    SendMessageW(hWnd, EM_REPLACESEL, TRUE, (LPARAM)L"");
+                }
+                if (pData) RecordEditSnapshot(hWnd, pData);
+                InvalidateRect(hWnd, NULL, FALSE);
+                outResult = 0;
+                return true;
+            }
+        }
+        break;
+    }
+
+    case WM_CHAR:
+    {
+        wchar_t ch = (wchar_t)wParam;
+        if (ch == 0x01 || ch == 0x1A || ch == 0x19 || ch == 0x7F)
+        {
+            outResult = 0;
+            return true;
+        }
+        break;
+    }
+
+    case WM_CUT:
+    case WM_CLEAR:
+    {
+        if (pData && pData->undoStack.empty()) RecordEditSnapshot(hWnd, pData);
+        outResult = DefSubclassProc(hWnd, uMsg, wParam, lParam);
+        if (pData) RecordEditSnapshot(hWnd, pData);
+        InvalidateRect(hWnd, NULL, FALSE);
+        return true;
+    }
+    }
+    return false;
 }
 
 // ModernEditSubclassProc: Exact clone of TrainSimConsistBuilder.cpp:2293
@@ -113,6 +302,12 @@ static LRESULT CALLBACK ModernEditSubclassProc(
     UINT_PTR uIdSubclass, DWORD_PTR dwRefData)
 {
     ModernEditData* pData = (ModernEditData*)dwRefData;
+
+    LRESULT hotkeyRes = 0;
+    if (HandleModernEditTextHotkeys(hWnd, uMsg, wParam, lParam, pData, hotkeyRes))
+    {
+        return hotkeyRes;
+    }
 
     switch (uMsg)
     {
@@ -158,12 +353,40 @@ static LRESULT CALLBACK ModernEditSubclassProc(
             SetCursor(LoadCursor(NULL, IDC_ARROW));
             return TRUE;
         }
+        if (pData && pData->isSearchBox && GetWindowTextLengthW(hWnd) > 0)
+        {
+            RECT rc;
+            GetClientRect(hWnd, &rc);
+            POINT pt;
+            GetCursorPos(&pt);
+            ScreenToClient(hWnd, &pt);
+            if (pt.x >= rc.right - 24)
+            {
+                SetCursor(LoadCursor(NULL, IDC_HAND));
+                return TRUE;
+            }
+        }
         break;
     }
 
     case WM_LBUTTONDOWN:
     case WM_LBUTTONDBLCLK:
     {
+        if (pData && pData->isSearchBox && GetWindowTextLengthW(hWnd) > 0)
+        {
+            RECT rc;
+            GetClientRect(hWnd, &rc);
+            int x = GET_X_LPARAM(lParam);
+            if (x >= rc.right - 24)
+            {
+                SetFocus(hWnd);
+                SetWindowTextW(hWnd, L"");
+                HWND hParent = GetParent(hWnd);
+                if (hParent) SendMessageW(hParent, WM_COMMAND, MAKEWPARAM(GetDlgCtrlID(hWnd), EN_CHANGE), (LPARAM)hWnd);
+                InvalidateRect(hWnd, NULL, FALSE);
+                return 0;
+            }
+        }
         bool isReadOnly = (GetWindowLongPtr(hWnd, GWL_STYLE) & ES_READONLY) != 0;
         if (!isReadOnly)
         {
@@ -295,13 +518,26 @@ static LRESULT CALLBACK ModernEditSubclassProc(
             }
         }
 
+        if (pData && pData->undoStack.empty()) RecordEditSnapshot(hWnd, pData);
         LRESULT lr = DefSubclassProc(hWnd, uMsg, wParam, lParam);
+        if (pData) RecordEditSnapshot(hWnd, pData);
+        InvalidateRect(hWnd, NULL, FALSE);
+        return lr;
+    }
+
+    case WM_CUT:
+    case WM_CLEAR:
+    {
+        if (pData && pData->undoStack.empty()) RecordEditSnapshot(hWnd, pData);
+        LRESULT lr = DefSubclassProc(hWnd, uMsg, wParam, lParam);
+        if (pData) RecordEditSnapshot(hWnd, pData);
         InvalidateRect(hWnd, NULL, FALSE);
         return lr;
     }
 
     case WM_PASTE:
     {
+        if (pData && pData->undoStack.empty()) RecordEditSnapshot(hWnd, pData);
         if (pData && pData->isNumericOnly)
         {
             if (OpenClipboard(hWnd))
@@ -324,6 +560,7 @@ static LRESULT CALLBACK ModernEditSubclassProc(
                         if (!filtered.empty())
                         {
                             SendMessageW(hWnd, EM_REPLACESEL, TRUE, (LPARAM)filtered.c_str());
+                            if (pData) RecordEditSnapshot(hWnd, pData);
                             InvalidateRect(hWnd, NULL, FALSE);
                         }
                         return 0;
@@ -333,6 +570,7 @@ static LRESULT CALLBACK ModernEditSubclassProc(
             }
         }
         LRESULT lr = DefSubclassProc(hWnd, uMsg, wParam, lParam);
+        if (pData) RecordEditSnapshot(hWnd, pData);
         InvalidateRect(hWnd, NULL, FALSE);
         return lr;
     }
@@ -401,18 +639,41 @@ static LRESULT CALLBACK ModernEditSubclassProc(
 
                 Gdiplus::RectF rcBox(0.5f, 0.5f, (Gdiplus::REAL)width - 1.0f, (Gdiplus::REAL)height - 1.0f);
                 Gdiplus::GraphicsPath boxPath;
-                AddRoundedRectPath(boxPath, rcBox, 4.0f);
+                if (pData && pData->isSearchBox)
+                {
+                    boxPath.AddRectangle(rcBox);
+                }
+                else
+                {
+                    AddRoundedRectPath(boxPath, rcBox, 4.0f);
+                }
 
                 Gdiplus::SolidBrush brBg(Gdiplus::Color(255, GetRValue(clrBg), GetGValue(clrBg), GetBValue(clrBg)));
                 g.FillPath(&brBg, &boxPath);
 
                 // 3. Render edit control text via WM_PRINTCLIENT (clipped cleanly inside rounded boundaries)
-                RECT rcClip = { rc.left + 2, rc.top + 1, rc.right - 2, rc.bottom - 2 };
+                int rightClip = (pData && pData->isSearchBox) ? (rc.right - 24) : (rc.right - 2);
+                RECT rcClip = { rc.left + 2, rc.top + 1, (std::max)((LONG)(rc.left + 4), (LONG)rightClip), rc.bottom - 2 };
                 HRGN hRgnClip = CreateRectRgnIndirect(&rcClip);
                 SelectClipRgn(hMemDC, hRgnClip);
                 DefSubclassProc(hWnd, WM_PRINTCLIENT, (WPARAM)hMemDC, PRF_CLIENT);
                 SelectClipRgn(hMemDC, NULL);
                 DeleteObject(hRgnClip);
+
+                // 3b. Draw search/clear glyph on right edge when in search-box mode
+                if (pData && pData->isSearchBox)
+                {
+                    bool hasText = (GetWindowTextLengthW(hWnd) > 0);
+                    RECT rcSearchIcon = { width - 24, 0, width - 4, height };
+                    HFONT hIconFont = CreateFontW(-12, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+                        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe MDL2 Assets");
+                    HGDIOBJ hOldF = SelectObject(hMemDC, hIconFont ? hIconFont : (HFONT)GetStockObject(DEFAULT_GUI_FONT));
+                    SetBkMode(hMemDC, TRANSPARENT);
+                    SetTextColor(hMemDC, hasText ? RGB(200, 205, 215) : RGB(130, 135, 145));
+                    DrawTextW(hMemDC, hasText ? L"\xE711" : L"\xE721", -1, &rcSearchIcon, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                    SelectObject(hMemDC, hOldF);
+                    if (hIconFont) DeleteObject(hIconFont);
+                }
 
                 // 4. Draw anti-aliased border around edit box
                 Gdiplus::Pen penBorder(Gdiplus::Color(255, GetRValue(clrBorder), GetGValue(clrBorder), GetBValue(clrBorder)), 1.0f);
@@ -458,7 +719,45 @@ static LRESULT CALLBACK ModernEditSubclassProc(
 
 } // namespace
 
-void ModernEdit_Attach(HWND hEdit, bool isNumericOnly, bool isCentered, bool allowDecimals, bool notifyParentOnEnter)
+static LRESULT CALLBACK ModernEditHotkeysOnlyProc(
+    HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lParam,
+    UINT_PTR uIdSubclass, DWORD_PTR dwRefData)
+{
+    ModernEditData* pData = (ModernEditData*)dwRefData;
+    LRESULT hotkeyRes = 0;
+    if (HandleModernEditTextHotkeys(hWnd, uMsg, wParam, lParam, pData, hotkeyRes))
+    {
+        return hotkeyRes;
+    }
+    switch (uMsg)
+    {
+    case WM_CHAR:
+    case WM_PASTE:
+    {
+        if (pData && pData->undoStack.empty()) RecordEditSnapshot(hWnd, pData);
+        LRESULT lr = DefSubclassProc(hWnd, uMsg, wParam, lParam);
+        if (pData) RecordEditSnapshot(hWnd, pData);
+        return lr;
+    }
+    case WM_NCDESTROY:
+    {
+        RemoveWindowSubclass(hWnd, ModernEditHotkeysOnlyProc, uIdSubclass);
+        delete pData;
+        break;
+    }
+    }
+    return DefSubclassProc(hWnd, uMsg, wParam, lParam);
+}
+
+void ModernEdit_AttachTextHotkeys(HWND hEdit)
+{
+    if (!hEdit || !IsWindow(hEdit)) return;
+    ModernEditData* data = new ModernEditData();
+    data->undoStack.push_back(CaptureEditSnapshot(hEdit));
+    SetWindowSubclass(hEdit, ModernEditHotkeysOnlyProc, (UINT_PTR)hEdit + 1, (DWORD_PTR)data);
+}
+
+void ModernEdit_Attach(HWND hEdit, bool isNumericOnly, bool isCentered, bool allowDecimals, bool notifyParentOnEnter, bool isSearchBox)
 {
     if (!hEdit || !IsWindow(hEdit)) return;
 
@@ -480,9 +779,11 @@ void ModernEdit_Attach(HWND hEdit, bool isNumericOnly, bool isCentered, bool all
     data->isCentered = isCentered;
     data->allowDecimals = allowDecimals;
     data->notifyParentOnEnter = notifyParentOnEnter;
+    data->isSearchBox = isSearchBox;
 
     SetPropW(hEdit, L"TSCB_ModernEditData", (HANDLE)data);
     SetWindowSubclass(hEdit, ModernEditSubclassProc, (UINT_PTR)hEdit, (DWORD_PTR)data);
+    data->undoStack.push_back(CaptureEditSnapshot(hEdit));
 
     if (isCentered)
     {
@@ -790,6 +1091,11 @@ bool ShowModernInputPrompt(
         HFONT hFontNormal = NULL;
         HFONT hFontBold = NULL;
         HBRUSH hbrBg = NULL;
+
+        int clientW = 440;
+        int clientH = 190;
+        RECT rcLbl1 = { 0 };
+        RECT rcLbl2 = { 0 };
     };
 
     PromptState st;
@@ -851,10 +1157,22 @@ bool ShowModernInputPrompt(
                 DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
 
             HINSTANCE hInst = ((LPCREATESTRUCT)lParam)->hInstance;
-            int y = 58;
+            int contentW = pSt->clientW - 48;
+            int y = 42;
+
+            HDC hdcMeasure = GetDC(hWnd);
+            HFONT hOldFont = hdcMeasure ? (HFONT)SelectObject(hdcMeasure, pSt->hFontNormal) : NULL;
+
+            pSt->rcLbl1 = { 24, y, 24 + contentW, y + 18 };
+            if (hdcMeasure && !pSt->label1.empty())
+            {
+                DrawTextW(hdcMeasure, pSt->label1.c_str(), -1, &pSt->rcLbl1, DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX);
+                pSt->rcLbl1.right = 24 + contentW;
+            }
+            y = pSt->rcLbl1.bottom + 10;
 
             const DWORD dwStyle = WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_CENTER | ES_MULTILINE | ES_AUTOHSCROLL;
-            pSt->hEdit1 = CreateWindowExW(0, L"EDIT", pSt->val1.c_str(), dwStyle, 24, y, 328, 32, hWnd, (HMENU)201, hInst, NULL);
+            pSt->hEdit1 = CreateWindowExW(0, L"EDIT", pSt->val1.c_str(), dwStyle, 24, y, contentW, 32, hWnd, (HMENU)201, hInst, NULL);
             if (pSt->hEdit1)
             {
                 SendMessageW(pSt->hEdit1, WM_SETFONT, (WPARAM)pSt->hFontNormal, MAKELPARAM(TRUE, 0));
@@ -865,8 +1183,14 @@ bool ShowModernInputPrompt(
 
             if (pSt->hasSecond)
             {
-                y += 24;
-                pSt->hEdit2 = CreateWindowExW(0, L"EDIT", pSt->val2.c_str(), dwStyle, 24, y, 328, 32, hWnd, (HMENU)202, hInst, NULL);
+                pSt->rcLbl2 = { 24, y, 24 + contentW, y + 18 };
+                if (hdcMeasure && !pSt->label2.empty())
+                {
+                    DrawTextW(hdcMeasure, pSt->label2.c_str(), -1, &pSt->rcLbl2, DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX);
+                    pSt->rcLbl2.right = 24 + contentW;
+                }
+                y = pSt->rcLbl2.bottom + 10;
+                pSt->hEdit2 = CreateWindowExW(0, L"EDIT", pSt->val2.c_str(), dwStyle, 24, y, contentW, 32, hWnd, (HMENU)202, hInst, NULL);
                 if (pSt->hEdit2)
                 {
                     SendMessageW(pSt->hEdit2, WM_SETFONT, (WPARAM)pSt->hFontNormal, MAKELPARAM(TRUE, 0));
@@ -876,11 +1200,20 @@ bool ShowModernInputPrompt(
                 y += 44;
             }
 
-            int btnY = y + 12;
+            if (hdcMeasure)
+            {
+                if (hOldFont) SelectObject(hdcMeasure, hOldFont);
+                ReleaseDC(hWnd, hdcMeasure);
+            }
+
+            int btnY = y + 10;
+            int btnTotalW = 90 + 10 + 80;
+            int btnX = (pSt->clientW - btnTotalW) / 2;
             pSt->hBtnOk = CreateWindowExW(0, L"BUTTON", L"OK", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
-                172, btnY, 90, 32, hWnd, (HMENU)IDOK, hInst, NULL);
+                btnX, btnY, 90, 32, hWnd, (HMENU)IDOK, hInst, NULL);
             pSt->hBtnCancel = CreateWindowExW(0, L"BUTTON", L"Cancel", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
-                272, btnY, 80, 32, hWnd, (HMENU)IDCANCEL, hInst, NULL);
+                btnX + 100, btnY, 80, 32, hWnd, (HMENU)IDCANCEL, hInst, NULL);
+            pSt->clientH = btnY + 32 + 22;
 
             if (pSt->hBtnOk)
             {
@@ -924,15 +1257,16 @@ bool ShowModernInputPrompt(
 
                 SelectObject(hdc, pSt->hFontTitle);
                 SetTextColor(hdc, RGB(255, 255, 255));
-                TextOutW(hdc, 24, 14, pSt->title.c_str(), (int)pSt->title.length());
+                RECT rcTitle = { 24, 14, rc.right - 24, 38 };
+                DrawTextW(hdc, pSt->title.c_str(), -1, &rcTitle, DT_LEFT | DT_TOP | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
 
                 SelectObject(hdc, pSt->hFontNormal);
                 SetTextColor(hdc, RGB(200, 205, 220));
-                TextOutW(hdc, 24, 40, pSt->label1.c_str(), (int)pSt->label1.length());
+                DrawTextW(hdc, pSt->label1.c_str(), -1, &pSt->rcLbl1, DT_LEFT | DT_TOP | DT_WORDBREAK | DT_NOPREFIX);
 
                 if (pSt->hasSecond)
                 {
-                    TextOutW(hdc, 24, 108, pSt->label2.c_str(), (int)pSt->label2.length());
+                    DrawTextW(hdc, pSt->label2.c_str(), -1, &pSt->rcLbl2, DT_LEFT | DT_TOP | DT_WORDBREAK | DT_NOPREFIX);
                 }
             }
             EndPaint(hWnd, &ps);
@@ -988,7 +1322,7 @@ bool ShowModernInputPrompt(
 
     DWORD dwDlgStyle = WS_POPUP | WS_CAPTION | WS_SYSMENU;
     DWORD dwDlgExStyle = WS_EX_TOPMOST;
-    int clientW = 376;
+    int clientW = st.clientW;
     int clientH = st.hasSecond ? 260 : 190;
 
     RECT rcClient = { 0, 0, clientW, clientH };
@@ -1005,6 +1339,13 @@ bool ShowModernInputPrompt(
     );
 
     if (!hDlg) return false;
+
+    // Resize to fit wrapped prompt height before centering
+    {
+        RECT rcAdj = { 0, 0, st.clientW, st.clientH };
+        AdjustWindowRectEx(&rcAdj, dwDlgStyle, FALSE, dwDlgExStyle);
+        SetWindowPos(hDlg, NULL, 0, 0, rcAdj.right - rcAdj.left, rcAdj.bottom - rcAdj.top, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+    }
 
     // Center over parent
     if (hParent && IsWindow(hParent))

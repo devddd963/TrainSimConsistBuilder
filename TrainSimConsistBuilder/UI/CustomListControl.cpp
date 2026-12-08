@@ -986,9 +986,14 @@ LRESULT CustomListControl::HandleMessage(UINT uMsg, WPARAM wParam, LPARAM lParam
             }
         }
 
-        // Pass 2: Draw unified vertical column separators top-to-bottom across row backgrounds
+        // Pass 2: Draw unified vertical column separators top-to-bottom down to the horizontal scrollbar tray
         if (m_bShowVerticalDividers)
         {
+            int trayTop = (std::max)(m_headerHeight, height - H_SCROLLBAR_HEIGHT);
+            int savedDivDC = SaveDC(hMemDC);
+            SelectClipRgn(hMemDC, NULL);
+            IntersectClipRect(hMemDC, 0, m_headerHeight, listW, trayTop);
+
             HPEN hPen    = CreatePen(PS_SOLID, 1, dividerCol);
             HPEN hOldPen = (HPEN)SelectObject(hMemDC, hPen);
 
@@ -996,7 +1001,7 @@ LRESULT CustomListControl::HandleMessage(UINT uMsg, WPARAM wParam, LPARAM lParam
             {
                 int xGutter = GetGutterWidth();
                 MoveToEx(hMemDC, xGutter, m_headerHeight, NULL);
-                LineTo(hMemDC, xGutter, rcList.bottom);
+                LineTo(hMemDC, xGutter, trayTop);
             }
 
             int xAccumDiv = GetGutterWidth() - m_scrollX;
@@ -1007,12 +1012,13 @@ LRESULT CustomListControl::HandleMessage(UINT uMsg, WPARAM wParam, LPARAM lParam
                 if (xAccumDiv > GetGutterWidth() && xAccumDiv < listW)
                 {
                     MoveToEx(hMemDC, xAccumDiv, m_headerHeight, NULL);
-                    LineTo(hMemDC, xAccumDiv, rcList.bottom);
+                    LineTo(hMemDC, xAccumDiv, trayTop);
                 }
             }
 
             SelectObject(hMemDC, hOldPen);
             DeleteObject(hPen);
+            RestoreDC(hMemDC, savedDivDC);
         }
 
         // Pass 3: Draw row cells (checkboxes, text, buttons)

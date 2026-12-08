@@ -606,7 +606,8 @@ struct DiskStockEntry {
 
 static void CollectStockFilesFast(
     const std::wstring& folderPath,
-    std::vector<DiskStockEntry>& outFiles
+    std::vector<DiskStockEntry>& outFiles,
+    int depth = 0
 )
 {
     if (g_bCancelStockScan) return;
@@ -630,10 +631,10 @@ static void CollectStockFilesFast(
 
             if (ffd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
             {
-                if (wcscmp(ffd.cFileName, L".") != 0 && wcscmp(ffd.cFileName, L"..") != 0)
+                if (depth == 0 && wcscmp(ffd.cFileName, L".") != 0 && wcscmp(ffd.cFileName, L"..") != 0)
                 {
                     std::wstring subFolder = folderPath + L"\\" + ffd.cFileName;
-                    CollectStockFilesFast(subFolder, outFiles);
+                    CollectStockFilesFast(subFolder, outFiles, depth + 1);
                 }
             }
             else

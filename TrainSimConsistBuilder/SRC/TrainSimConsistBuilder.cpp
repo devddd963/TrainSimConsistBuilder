@@ -1,4 +1,4 @@
-#include <unordered_map>
+﻿#include <unordered_map>
 enum ActivePane {
     PANE_CONSIST,
     PANE_STOCK,
@@ -34,6 +34,7 @@ HWND g_hCustomTitleBar = NULL;
 HWND g_hNavToolbar = NULL;
 HWND g_hCommandBar = NULL;
 HWND g_hConsistHeader = NULL;
+HWND g_hConsistSearchEdit = NULL;
 HWND g_hConsistList = NULL;
 HWND g_hStockHeader = NULL;
 HWND g_hCategoryTree = NULL;
@@ -109,6 +110,7 @@ std::vector<size_t> g_FilteredSoundIndices;
 // Tree Node Handles
 CustomTreeNode* g_pNodeEngines = nullptr;
 CustomTreeNode* g_pNodeWagons = nullptr;
+CustomTreeNode* g_pNodeAllStock = nullptr;
 CustomTreeNode* g_pNodeEnginesAll = nullptr;
 CustomTreeNode* g_pNodeWagonsAll = nullptr;
 CustomTreeNode* g_pNodeDiesel = nullptr;
@@ -190,6 +192,14 @@ void PopulateAssetGridPane(int paneIdx, CustomTreeNode* hSelected = nullptr);
 static ActivityConsistReader::ActivityData g_CurrentActivityData;
 static std::wstring g_CurrentActivityFilePath;
 static int g_CurrentActivityConsistIndex = -1;
+#define WM_APP_ACT_HEALTH_READY (WM_APP + 215)
+static std::atomic<uint64_t> g_ActivityHealthGen{ 0 };
+struct ActivityHealthBatchResult
+{
+    uint64_t genId = 0;
+    std::vector<std::wstring> statuses;
+    std::vector<bool> isBrokenFlags;
+};
 
 HWND g_hLabelFileName   = NULL;  // caption: "File Name (.con)"
 HWND g_hEditFileName    = NULL;  // edit field for physical on-disk .con filename
@@ -206,6 +216,10 @@ HWND g_hVisualConsistView = NULL; // 2D Visual Consist Track Preview (Docked / F
 HWND g_hUnitPreviewCard   = NULL; // Embedded Live 3D Rolling Stock Preview Card
 HWND g_hSectionTrainCfg  = NULL;  // "TRAIN DETAILS" centered section header
 HWND g_hSectionUnits     = NULL;  // "Consist Units" section header
+HWND g_hEditorUnitSearch = NULL;  // Search box in Consist Units header
+std::wstring g_szEditorUnitSearchQuery;
+int g_LastUnitsTotal     = 0;
+int g_LastUnitsBroken    = 0;
 
 HWND g_hSectionMetrics    = NULL; // "TRAIN SUMMARY & METRICS" centered section header
 HWND g_hLabelMetricMass   = NULL;
@@ -351,6 +365,14 @@ enum class UnitHealthStatus
     CorruptedShape
 };
 
+struct HealthyStockMetaEntry
+{
+    ULONGLONG lastWriteTime = 0;
+    ULONGLONG fileSize = 0;
+};
+static std::unordered_map<std::wstring, HealthyStockMetaEntry> g_HealthyStockMetaCache;
+static std::mutex g_HealthyStockMetaMutex;
+
 static UnitHealthStatus GetUnitHealthOnDisk(const ConsistReader::UnitInfo& unit, const std::wstring& basePath)
 {
     if (unit.uid.empty() || unit.parentDir.empty()) return UnitHealthStatus::MissingStock;
@@ -374,6 +396,23 @@ static UnitHealthStatus GetUnitHealthOnDisk(const ConsistReader::UnitInfo& unit,
         unitPath = altPath;
     }
 
+    WIN32_FILE_ATTRIBUTE_DATA fad = {};
+    bool hasMeta = (GetFileAttributesExW(unitPath.c_str(), GetFileExInfoStandard, &fad) != FALSE);
+    ULONGLONG curWriteTime = hasMeta ? (((ULONGLONG)fad.ftLastWriteTime.dwHighDateTime << 32) | fad.ftLastWriteTime.dwLowDateTime) : 0;
+    ULONGLONG curFileSize  = hasMeta ? (((ULONGLONG)fad.nFileSizeHigh << 32) | fad.nFileSizeLow) : 0;
+
+    if (hasMeta)
+    {
+        std::lock_guard<std::mutex> lock(g_HealthyStockMetaMutex);
+        auto itCache = g_HealthyStockMetaCache.find(unitPath);
+        if (itCache != g_HealthyStockMetaCache.end() &&
+            itCache->second.lastWriteTime == curWriteTime &&
+            itCache->second.fileSize == curFileSize)
+        {
+            return UnitHealthStatus::Healthy;
+        }
+    }
+
     if (StockSpecReader::IsStockCorrupted(unitPath))
     {
         return UnitHealthStatus::CorruptedStock;
@@ -393,6 +432,11 @@ static UnitHealthStatus GetUnitHealthOnDisk(const ConsistReader::UnitInfo& unit,
         return UnitHealthStatus::CorruptedShape;
     }
 
+    if (hasMeta)
+    {
+        std::lock_guard<std::mutex> lock(g_HealthyStockMetaMutex);
+        g_HealthyStockMetaCache[unitPath] = { curWriteTime, curFileSize };
+    }
     return UnitHealthStatus::Healthy;
 }
 
@@ -450,7 +494,7 @@ static std::wstring EvaluateStockHealth(StockItem& item, const std::wstring& bas
         return item.szStatus;
     }
 
-    item.szStatus = L"Healthy";
+    item.szStatus = spec.hasOpenRailsOverride ? L"Healthy (OR)" : L"Healthy";
     return item.szStatus;
 }
 
@@ -910,6 +954,8 @@ void SwitchActiveConsistTab(HWND hWnd, int newSel)
             if (g_hEditorPane)       ShowWindow(g_hEditorPane,       SW_HIDE);
             if (g_hSectionTrainCfg)  ShowWindow(g_hSectionTrainCfg,  SW_HIDE);
             if (g_hSectionUnits)     ShowWindow(g_hSectionUnits,     SW_HIDE);
+        if (g_hEditorUnitSearch) ShowWindow(g_hEditorUnitSearch, SW_HIDE);
+            if (g_hEditorUnitSearch) ShowWindow(g_hEditorUnitSearch, SW_HIDE);
             if (g_hLabelFileName)    ShowWindow(g_hLabelFileName,    SW_HIDE);
             if (g_hEditFileName)     ShowWindow(g_hEditFileName,     SW_HIDE);
             if (g_hLabelTrainCfgId)  ShowWindow(g_hLabelTrainCfgId,  SW_HIDE);
@@ -1404,6 +1450,9 @@ static void PopulateCategoryTree()
 {
     g_CategoryTreeView.Clear();
 
+    // 0. All Rolling Stock Node (Engines + Wagons)
+    g_pNodeAllStock = g_CategoryTreeView.AddRoot(L"All", L"AllStock", 0, false);
+
     // 1. Engines Node
     g_pNodeEngines = g_CategoryTreeView.AddRoot(L"Engines", L"Engines", 0, true);
 
@@ -1426,7 +1475,7 @@ static void PopulateCategoryTree()
     // Auto-expand root category nodes and select "All" engines by default
     g_CategoryTreeView.ExpandNode(g_pNodeEngines, true);
     g_CategoryTreeView.ExpandNode(g_pNodeWagons, true);
-    g_CategoryTreeView.SelectNode(g_pNodeEnginesAll);
+    g_CategoryTreeView.SelectNode(g_pNodeAllStock);
 }
 
 static void PopulateRouteActivityTree()
@@ -1515,15 +1564,57 @@ static void OnRouteActivitySelected(HWND hWnd, CustomTreeNode* pItem)
 
         PopulateActivityConsistList();
 
-        // Automatically select and load first consist into workspace if available
+        void SyncWorkspaceToSelectedConsist(HWND hWnd);
+        // Automatically select and sync first consist into workspace immediately
         if (!g_CurrentActivityData.consists.empty())
         {
             g_ConsistList.SetSelectedIndex(0);
-            LoadAndDisplayActivityConsist(hWnd, 0);
         }
-        else
+        SyncWorkspaceToSelectedConsist(hWnd);
+
+        // Phase 2: Evaluate all activity consists' health asynchronously in background
+        uint64_t genId = ++g_ActivityHealthGen;
+        if (!g_CurrentActivityData.consists.empty())
         {
-            ResetConsistEditorWorkspace(hWnd);
+            auto consistsCopy = g_CurrentActivityData.consists;
+            std::wstring basePathCopy = g_szBasePath;
+            std::thread([hWnd, genId, consistsCopy = std::move(consistsCopy), basePathCopy = std::move(basePathCopy)]() {
+                auto* pRes = new ActivityHealthBatchResult();
+                pRes->genId = genId;
+                pRes->statuses.reserve(consistsCopy.size());
+                pRes->isBrokenFlags.reserve(consistsCopy.size());
+
+                for (const auto& con : consistsCopy)
+                {
+                    if (g_ActivityHealthGen.load() != genId) break;
+                    bool hasMissingStock = false, hasCorruptedStock = false, hasMissingShape = false, hasCorruptedShape = false;
+                    for (const auto& u : con.units)
+                    {
+                        UnitHealthStatus uh = GetUnitHealthOnDisk(u, basePathCopy);
+                        if (uh == UnitHealthStatus::MissingStock) hasMissingStock = true;
+                        else if (uh == UnitHealthStatus::CorruptedStock) hasCorruptedStock = true;
+                        else if (uh == UnitHealthStatus::MissingShape) hasMissingShape = true;
+                        else if (uh == UnitHealthStatus::CorruptedShape) hasCorruptedShape = true;
+                    }
+                    bool isBroken = (hasMissingStock || hasCorruptedStock || hasMissingShape || hasCorruptedShape);
+                    std::wstring st = L"Healthy";
+                    if (hasMissingStock) st = L"Missing Stock";
+                    else if (hasCorruptedStock) st = L"Corrupted Stock";
+                    else if (hasMissingShape) st = L"Missing Shape";
+                    else if (hasCorruptedShape) st = L"Corrupted Shape";
+                    pRes->statuses.push_back(st);
+                    pRes->isBrokenFlags.push_back(isBroken);
+                }
+
+                if (g_ActivityHealthGen.load() == genId && IsWindow(hWnd))
+                {
+                    PostMessageW(hWnd, WM_APP_ACT_HEALTH_READY, 0, (LPARAM)pRes);
+                }
+                else
+                {
+                    delete pRes;
+                }
+            }).detach();
         }
     }
     else
@@ -1604,9 +1695,14 @@ struct ScannedConsist {
 
 static std::vector<ScannedConsist> g_ScannedConsistsCache;
 
+static int g_PendingConsistScrollY = -1;
+
 static void PopulateConsistListFromCache()
 {
     if (!g_hConsistList) return;
+
+    int savedScrollY = (g_PendingConsistScrollY >= 0) ? g_PendingConsistScrollY : g_ConsistList.GetScrollY();
+    g_PendingConsistScrollY = -1;
 
     g_ConsistList.Clear();
 
@@ -1698,6 +1794,11 @@ static void PopulateConsistListFromCache()
     int curSortCol = g_ConsistList.GetSortColumn();
     if (curSortCol < 0) curSortCol = 0;
     g_ConsistList.SortByColumn(curSortCol, false);
+
+    if (savedScrollY > 0)
+    {
+        g_ConsistList.SetScrollY(savedScrollY);
+    }
 }
 
 // Global Directory Watcher state
@@ -2060,6 +2161,38 @@ DWORD WINAPI ConsistScannerThreadProc(LPVOID lpParam)
         basePath += L'\\';
     }
 
+    std::unordered_map<std::wstring, DatabaseManager::ConsistCacheEntry> cachedConsistMap;
+    DatabaseManager::LoadConsistMap(cachedConsistMap);
+
+    // Build fast in-memory unit health lookup from SQLite-backed g_StockCache
+    auto toLowerCopy = [](std::wstring s) {
+        for (wchar_t& c : s) c = towlower(c);
+        return s;
+    };
+    auto mapStockStatus = [](const std::wstring& st) -> UnitHealthStatus {
+        if (st == L"Corrupted Stock") return UnitHealthStatus::CorruptedStock;
+        if (st == L"Corrupted Shape") return UnitHealthStatus::CorruptedShape;
+        if (st == L"Missing Shape")   return UnitHealthStatus::MissingShape;
+        return UnitHealthStatus::Healthy;
+    };
+
+    std::unordered_map<std::wstring, UnitHealthStatus> stockStatusMap;
+    {
+        EnterCriticalSection(&g_StockCacheCS);
+        stockStatusMap.reserve(g_StockCache.size());
+        for (const auto& item : g_StockCache)
+        {
+            if (item.szFolder.empty() || item.szFileName.empty()) continue;
+            std::wstring key = toLowerCopy(item.szFolder + L"\\" + item.szFileName + item.szExtension);
+            stockStatusMap[std::move(key)] = mapStockStatus(item.szStatus);
+        }
+        LeaveCriticalSection(&g_StockCacheCS);
+    }
+
+    // Per-scan memoization so each unique unit (e.g. WAP7.eng) is resolved once across all consists
+    std::unordered_map<std::wstring, UnitHealthStatus> unitHealthMemo;
+
+    std::vector<DatabaseManager::ConsistCacheEntry> updatedConsistCache;
     std::wstring searchPath = basePath + L"TRAINS\\CONSISTS\\*.con";
 
     WIN32_FIND_DATAW ffd;
@@ -2074,10 +2207,37 @@ DWORD WINAPI ConsistScannerThreadProc(LPVOID lpParam)
             if (!(ffd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY))
             {
                 std::wstring fileFullPath = basePath + L"TRAINS\\CONSISTS\\" + ffd.cFileName;
-                
-                std::string ascii = ReadConFileToAscii(fileFullPath);
-                int nUnits = CountCarsInAscii(ascii);
-                std::wstring szConsistName = ExtractConsistName(ascii);
+                uint64_t curWriteTime = ((uint64_t)ffd.ftLastWriteTime.dwHighDateTime << 32) | ffd.ftLastWriteTime.dwLowDateTime;
+                uint64_t curFileSize  = ((uint64_t)ffd.nFileSizeHigh << 32) | ffd.nFileSizeLow;
+
+                bool hasMissingStock = false;
+                bool hasCorruptedStock = false;
+                bool hasMissingShape = false;
+                bool hasCorruptedShape = false;
+                int nUnits = 0;
+                std::wstring szConsistName;
+                std::wstring szModifiedStr;
+
+                std::wstring fileKey = toLowerCopy(ffd.cFileName);
+                auto itCached = cachedConsistMap.find(fileKey);
+                bool cacheHit = (itCached != cachedConsistMap.end() &&
+                                 itCached->second.lastWriteTime == curWriteTime &&
+                                 itCached->second.fileSize == curFileSize);
+
+                ConsistReader::ConsistData conData;
+                bool loadedOk = false;
+                try
+                {
+                    conData = ConsistReader::LoadConsist(fileFullPath);
+                    loadedOk = true;
+                    szConsistName = conData.trainCfg.name;
+                    nUnits = cacheHit ? itCached->second.unitsCount : conData.totalUnits;
+                }
+                catch (...)
+                {
+                    hasMissingStock = true;
+                    if (cacheHit) nUnits = itCached->second.unitsCount;
+                }
 
                 if (szConsistName.empty())
                 {
@@ -2090,6 +2250,26 @@ DWORD WINAPI ConsistScannerThreadProc(LPVOID lpParam)
                     szConsistName = fName;
                 }
 
+                if (cacheHit && !itCached->second.modifiedStr.empty())
+                {
+                    szModifiedStr = itCached->second.modifiedStr;
+                }
+                else
+                {
+                    szModifiedStr = FormatFileTimeFriendly(ffd.ftLastWriteTime);
+                }
+
+                if (searchFilter.empty())
+                {
+                    DatabaseManager::ConsistCacheEntry ce;
+                    ce.fileName = ffd.cFileName;
+                    ce.unitsCount = nUnits;
+                    ce.lastWriteTime = curWriteTime;
+                    ce.fileSize = curFileSize;
+                    ce.modifiedStr = szModifiedStr;
+                    updatedConsistCache.push_back(std::move(ce));
+                }
+
                 // Check search filter match (against filename or internal name)
                 if (!searchFilter.empty() && 
                     !StringContainsIgnoreCase(ffd.cFileName, searchFilter) &&
@@ -2098,17 +2278,43 @@ DWORD WINAPI ConsistScannerThreadProc(LPVOID lpParam)
                     continue;
                 }
 
-                // Health check: verify all engines/wagons and shapes exist on disk
-                bool hasMissingStock = false;
-                bool hasCorruptedStock = false;
-                bool hasMissingShape = false;
-                bool hasCorruptedShape = false;
-                try
+                // Health check: query SQLite-backed g_StockCache + per-scan memoization first, fall back to disk only on cache miss
+                if (loadedOk)
                 {
-                    ConsistReader::ConsistData conData = ConsistReader::LoadConsist(fileFullPath);
                     for (const auto& unit : conData.units)
                     {
-                        UnitHealthStatus h = GetUnitHealthOnDisk(unit, basePath);
+                        UnitHealthStatus h = UnitHealthStatus::MissingStock;
+                        if (!unit.uid.empty() && !unit.parentDir.empty())
+                        {
+                            std::wstring ext = unit.isEngine ? L".eng" : L".wag";
+                            std::wstring unitKey = toLowerCopy(unit.parentDir + L"\\" + unit.uid + ext);
+                            auto itMemo = unitHealthMemo.find(unitKey);
+                            if (itMemo != unitHealthMemo.end())
+                            {
+                                h = itMemo->second;
+                            }
+                            else
+                            {
+                                auto itStock = stockStatusMap.find(unitKey);
+                                if (itStock == stockStatusMap.end())
+                                {
+                                    std::wstring altExt = unit.isEngine ? L".wag" : L".eng";
+                                    std::wstring altKey = toLowerCopy(unit.parentDir + L"\\" + unit.uid + altExt);
+                                    itStock = stockStatusMap.find(altKey);
+                                }
+
+                                if (itStock != stockStatusMap.end())
+                                {
+                                    h = itStock->second;
+                                }
+                                else
+                                {
+                                    h = GetUnitHealthOnDisk(unit, basePath);
+                                }
+                                unitHealthMemo[unitKey] = h;
+                            }
+                        }
+
                         if (h == UnitHealthStatus::MissingStock)
                         {
                             hasMissingStock = true;
@@ -2128,17 +2334,13 @@ DWORD WINAPI ConsistScannerThreadProc(LPVOID lpParam)
                         }
                     }
                 }
-                catch (...)
-                {
-                    hasMissingStock = true;
-                }
                 bool isBroken = (hasMissingStock || hasCorruptedStock || hasMissingShape || hasCorruptedShape);
 
                 ScannedConsist* pConsist = new ScannedConsist();
                 pConsist->szFileName = ffd.cFileName;
                 pConsist->szName = szConsistName;
                 pConsist->nUnits = nUnits;
-                pConsist->szLastModified = FormatFileTimeFriendly(ffd.ftLastWriteTime);
+                pConsist->szLastModified = szModifiedStr;
                 pConsist->ftLastWriteTime = ffd.ftLastWriteTime;
                 pConsist->isBroken = isBroken;
                 pConsist->hasMissingStock = hasMissingStock;
@@ -2158,6 +2360,10 @@ DWORD WINAPI ConsistScannerThreadProc(LPVOID lpParam)
     }
 
     PostMessageW(hWndParent, WM_CONSIST_SCAN_COMPLETE, 0, 0);
+    if (!g_bCancelScan && searchFilter.empty())
+    {
+        DatabaseManager::SaveConsistCache(updatedConsistCache);
+    }
     return 0;
 }
 
@@ -2172,6 +2378,7 @@ static void ResetConsistEditorWorkspace(HWND hWnd)
         if (g_hClassicConsistView) ShowWindow(g_hClassicConsistView, SW_SHOW);
         if (g_hSectionTrainCfg)  ShowWindow(g_hSectionTrainCfg,  SW_HIDE);
         if (g_hSectionUnits)     ShowWindow(g_hSectionUnits,     SW_HIDE);
+        if (g_hEditorUnitSearch) ShowWindow(g_hEditorUnitSearch, SW_HIDE);
         if (g_hLabelFileName)    ShowWindow(g_hLabelFileName,    SW_HIDE);
         if (g_hEditFileName)     ShowWindow(g_hEditFileName,     SW_HIDE);
         if (g_hLabelTrainCfgId)  ShowWindow(g_hLabelTrainCfgId,  SW_HIDE);
@@ -2188,6 +2395,7 @@ static void ResetConsistEditorWorkspace(HWND hWnd)
         if (g_hClassicConsistView) ShowWindow(g_hClassicConsistView, SW_HIDE);
         if (g_hSectionTrainCfg)  ShowWindow(g_hSectionTrainCfg,  SW_SHOW);
         if (g_hSectionUnits)     ShowWindow(g_hSectionUnits,     SW_SHOW);
+        if (g_hEditorUnitSearch) ShowWindow(g_hEditorUnitSearch, SW_SHOW);
         if (g_ActiveTab == 0)
         {
             if (g_hLabelFileName)    ShowWindow(g_hLabelFileName,    SW_SHOW);
@@ -2292,10 +2500,12 @@ static void TriggerConsistsRescan(HWND hWnd)
 {
     if (g_szBasePath.empty()) return;
 
-    // Clear existing list and cache
+    // Clear existing list and cache (preserving scroll position across rescan)
     g_ScannedConsistsCache.clear();
     if (g_hConsistList)
     {
+        int curY = g_ConsistList.GetScrollY();
+        if (curY > 0) g_PendingConsistScrollY = curY;
         g_ConsistList.Clear();
     }
 
@@ -2348,12 +2558,6 @@ std::wstring EnsureConsistFilePath(const std::wstring& basePath, const std::wstr
         p += L".con";
     }
     return p;
-}
-
-void TriggerAppConsistsRescan(HWND hWnd)
-{
-    if (!hWnd && g_hConsistList) hWnd = GetAncestor(g_hConsistList, GA_ROOT);
-    TriggerConsistsRescan(hWnd);
 }
 
 DWORD WINAPI ConsistWatcherThreadProc(LPVOID lpParam)
@@ -2440,378 +2644,6 @@ static HFONT CreateMdl2IconFont(float pointSize, int weight = FW_NORMAL)
 }
 
 static HFONT g_hStockMdl2Font = NULL;
-
-// ModernEditSubclassProc: Windows 11 rounded-corner flat border & accent focus for Edit controls
-static LRESULT CALLBACK ModernEditSubclassProc(
-    HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lParam,
-    UINT_PTR uIdSubclass, DWORD_PTR dwRefData)
-{
-    switch (uMsg)
-    {
-    case WM_SETFOCUS:
-    {
-        bool isReadOnly = (GetWindowLongPtr(hWnd, GWL_STYLE) & ES_READONLY) != 0;
-        if (!isReadOnly)
-        {
-            g_hFocusedEdit = hWnd;
-        }
-        else
-        {
-            g_hFocusedEdit = NULL;
-            HideCaret(hWnd);
-        }
-        InvalidateRect(GetParent(hWnd), NULL, FALSE);
-        InvalidateRect(hWnd, NULL, TRUE);
-        break;
-    }
-
-    case WM_KILLFOCUS:
-        if (g_hFocusedEdit == hWnd) g_hFocusedEdit = NULL;
-        InvalidateRect(GetParent(hWnd), NULL, FALSE);
-        InvalidateRect(hWnd, NULL, TRUE);
-        break;
-
-    case WM_SETCURSOR:
-    {
-        if (!IsWindowEnabled(hWnd))
-        {
-            SetCursor(LoadCursor(NULL, IDC_ARROW));
-            return TRUE;
-        }
-        if ((uIdSubclass >= 40 && uIdSubclass <= 42) || uIdSubclass == 45)
-        {
-            POINT pt;
-            GetCursorPos(&pt);
-            ScreenToClient(hWnd, &pt);
-            RECT rc;
-            GetClientRect(hWnd, &rc);
-            RECT rcIcon = { rc.right - 26, rc.top, rc.right - 4, rc.bottom };
-            if (GetWindowTextLengthW(hWnd) > 0 && PtInRect(&rcIcon, pt))
-            {
-                SetCursor(LoadCursor(NULL, IDC_HAND));
-                return TRUE;
-            }
-        }
-        bool isReadOnly = (GetWindowLongPtr(hWnd, GWL_STYLE) & ES_READONLY) != 0;
-        if (isReadOnly)
-        {
-            SetCursor(LoadCursor(NULL, IDC_ARROW));
-            return TRUE;
-        }
-        break;
-    }
-
-    case WM_LBUTTONDOWN:
-    case WM_LBUTTONDBLCLK:
-    {
-        if ((uIdSubclass >= 40 && uIdSubclass <= 42) || uIdSubclass == 45)
-        {
-            POINT pt = { (int)(short)LOWORD(lParam), (int)(short)HIWORD(lParam) };
-            RECT rc;
-            GetClientRect(hWnd, &rc);
-            RECT rcIcon = { rc.right - 26, rc.top, rc.right - 4, rc.bottom };
-            if (GetWindowTextLengthW(hWnd) > 0 && PtInRect(&rcIcon, pt))
-            {
-                SetWindowTextW(hWnd, L"");
-                InvalidateRect(hWnd, NULL, TRUE);
-                UpdateWindow(hWnd);
-                if (uIdSubclass == 45)
-                {
-                    g_szSoundSearchQuery = L"";
-                    RefreshSoundList();
-                }
-                else
-                {
-                    int paneIdx = (int)(uIdSubclass - 40);
-                    if (paneIdx >= 0 && paneIdx < 3)
-                    {
-                        g_szPaneSearchQuery[paneIdx] = L"";
-                        PopulateAssetGridPane(paneIdx);
-                    }
-                }
-                SetFocus(hWnd);
-                return 0;
-            }
-        }
-        bool isReadOnly = (GetWindowLongPtr(hWnd, GWL_STYLE) & ES_READONLY) != 0;
-        if (isReadOnly)
-        {
-            LRESULT lr = DefSubclassProc(hWnd, uMsg, wParam, lParam);
-            HideCaret(hWnd);
-            return lr;
-        }
-        break;
-    }
-
-    case WM_LBUTTONUP:
-    {
-        LRESULT lr = DefSubclassProc(hWnd, uMsg, wParam, lParam);
-        InvalidateRect(hWnd, NULL, FALSE);
-        return lr;
-    }
-
-    case WM_SIZE:
-        InvalidateRect(hWnd, NULL, TRUE);
-        break;
-
-    case WM_GETDLGCODE:
-        if ((uIdSubclass >= 40 && uIdSubclass <= 42) || uIdSubclass == 45)
-        {
-            if (lParam && ((MSG*)lParam)->message == WM_KEYDOWN && ((MSG*)lParam)->wParam == VK_RETURN)
-                return DLGC_WANTALLKEYS;
-        }
-        break;
-
-    case WM_CHAR:
-    {
-        if ((uIdSubclass >= 40 && uIdSubclass <= 42) || uIdSubclass == 45)
-        {
-            if (wParam == VK_RETURN)
-                return 0;
-        }
-
-        LRESULT lr = DefSubclassProc(hWnd, uMsg, wParam, lParam);
-        InvalidateRect(hWnd, NULL, FALSE);
-        return lr;
-    }
-
-    case WM_PASTE:
-    {
-        LRESULT lr = DefSubclassProc(hWnd, uMsg, wParam, lParam);
-        InvalidateRect(hWnd, NULL, FALSE);
-        return lr;
-    }
-
-    case WM_KEYUP:
-    {
-        LRESULT lr = DefSubclassProc(hWnd, uMsg, wParam, lParam);
-        InvalidateRect(hWnd, NULL, FALSE);
-        return lr;
-    }
-
-    case WM_KEYDOWN:
-        if ((uIdSubclass >= 40 && uIdSubclass <= 42) || uIdSubclass == 45)
-        {
-            if (wParam == VK_RETURN)
-                return 0;
-            if (wParam == VK_ESCAPE)
-            {
-                SetWindowTextW(hWnd, L"");
-                InvalidateRect(hWnd, NULL, TRUE);
-                UpdateWindow(hWnd);
-                if (uIdSubclass == 45)
-                {
-                    g_szSoundSearchQuery = L"";
-                    RefreshSoundList();
-                }
-                else
-                {
-                    int paneIdx = (int)(uIdSubclass - 40);
-                    if (paneIdx >= 0 && paneIdx < 3)
-                    {
-                        g_szPaneSearchQuery[paneIdx] = L"";
-                        PopulateAssetGridPane(paneIdx);
-                    }
-                }
-                return 0;
-            }
-        }
-        break;
-
-    case WM_MOUSEMOVE:
-    {
-        if (!IsWindowEnabled(hWnd))
-        {
-            if (g_hHoveredEdit == hWnd) g_hHoveredEdit = NULL;
-            break;
-        }
-        if (((uIdSubclass >= 40 && uIdSubclass <= 42) || uIdSubclass == 45) && GetWindowTextLengthW(hWnd) > 0)
-        {
-            InvalidateRect(hWnd, NULL, FALSE);
-        }
-        if (g_hHoveredEdit != hWnd)
-        {
-            g_hHoveredEdit = hWnd;
-            
-            TRACKMOUSEEVENT tme;
-            tme.cbSize = sizeof(TRACKMOUSEEVENT);
-            tme.dwFlags = TME_LEAVE;
-            tme.hwndTrack = hWnd;
-            TrackMouseEvent(&tme);
-            
-            InvalidateRect(GetParent(hWnd), NULL, FALSE);
-            InvalidateRect(hWnd, NULL, TRUE);
-        }
-        break;
-    }
-    
-    case WM_MOUSELEAVE:
-    {
-        if (g_hHoveredEdit == hWnd)
-        {
-            g_hHoveredEdit = NULL;
-            InvalidateRect(GetParent(hWnd), NULL, FALSE);
-            InvalidateRect(hWnd, NULL, TRUE);
-        }
-        break;
-    }
-
-    case WM_ERASEBKGND:
-        return 1;
-
-    case WM_PAINT:
-    {
-        PAINTSTRUCT ps;
-        HDC hdc = BeginPaint(hWnd, &ps);
-        if (hdc)
-        {
-            RECT rc;
-            GetClientRect(hWnd, &rc);
-            int width = rc.right;
-            int height = rc.bottom;
-
-            if (width > 0 && height > 0)
-            {
-                HDC hMemDC = CreateCompatibleDC(hdc);
-                HBITMAP hMemBmp = CreateCompatibleBitmap(hdc, width, height);
-                HBITMAP hOldBmp = (HBITMAP)SelectObject(hMemDC, hMemBmp);
-
-                bool isEnabled = IsWindowEnabled(hWnd) != FALSE;
-                bool focused = isEnabled && (g_hFocusedEdit == hWnd);
-                bool hovered = isEnabled && (g_hHoveredEdit == hWnd);
-                bool hasText = (GetWindowTextLengthW(hWnd) > 0);
-
-                // 1. Fill parent workspace background to anti-alias corners
-                HBRUSH hbrParent = CreateSolidBrush(UITheme::DarkBackground);
-                FillRect(hMemDC, &rc, hbrParent);
-                DeleteObject(hbrParent);
-
-                // 2. Select edit box background color based on active state (Win11 Explorer spec)
-                COLORREF clrBg;
-                COLORREF clrBorder;
-                if (!isEnabled)
-                {
-                    clrBg = RGB(26, 26, 26);
-                    clrBorder = RGB(40, 40, 40);
-                }
-                else
-                {
-                    clrBg = focused ? RGB(30, 30, 30) : (hovered ? RGB(45, 45, 45) : RGB(38, 38, 38));
-                    clrBorder = focused ? RGB(70, 70, 70) : (hovered ? RGB(65, 65, 65) : RGB(50, 50, 50));
-                }
-
-                EnsureGdiPlus();
-                Gdiplus::Graphics g(hMemDC);
-                g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
-                g.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHighQuality);
-
-                Gdiplus::RectF rcBox(0.5f, 0.5f, (Gdiplus::REAL)width - 1.0f, (Gdiplus::REAL)height - 1.0f);
-                Gdiplus::GraphicsPath boxPath;
-                AddRoundedRectPath(boxPath, rcBox, 4.0f);
-
-                Gdiplus::SolidBrush brBg(Gdiplus::Color(255, GetRValue(clrBg), GetGValue(clrBg), GetBValue(clrBg)));
-                g.FillPath(&brBg, &boxPath);
-
-                // 3. Render edit control text onto memory DC (clipped cleanly within rounded boundaries)
-                RECT rcClip = { rc.left + 2, rc.top + 1, rc.right - 2, rc.bottom - 2 };
-                HRGN hRgnClip = CreateRectRgnIndirect(&rcClip);
-                SelectClipRgn(hMemDC, hRgnClip);
-                DefSubclassProc(hWnd, WM_PRINTCLIENT, (WPARAM)hMemDC, PRF_CLIENT);
-                SelectClipRgn(hMemDC, NULL);
-                DeleteObject(hRgnClip);
-
-                // 4. Draw anti-aliased border around edit box
-                Gdiplus::Pen penBorder(Gdiplus::Color(255, GetRValue(clrBorder), GetGValue(clrBorder), GetBValue(clrBorder)), 1.0f);
-                g.DrawPath(&penBorder, &boxPath);
-
-                // 5. For search controls: draw placeholder when empty and unfocused, plus right icon (clear '✕' \xE711 or search glass \xE721)
-                if ((uIdSubclass >= 40 && uIdSubclass <= 42) || uIdSubclass == 45)
-                {
-                    if (!focused && !hasText)
-                    {
-                        RECT rcText = rc;
-                        rcText.left += 8;
-                        rcText.right -= 26;
-                        SetTextColor(hMemDC, RGB(140, 140, 148));
-                        SetBkMode(hMemDC, TRANSPARENT);
-                        HFONT hFont = (HFONT)SendMessage(hWnd, WM_GETFONT, 0, 0);
-                        if (!hFont) hFont = hUIFont;
-                        HGDIOBJ hOldF = SelectObject(hMemDC, hFont ? hFont : (HFONT)GetStockObject(DEFAULT_GUI_FONT));
-                        const wchar_t* pszPlaceholder = (uIdSubclass == 45) ? L"Search sound files (SMS) by name or folder..." : L"Search...";
-                        DrawTextW(hMemDC, pszPlaceholder, -1, &rcText, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-                        SelectObject(hMemDC, hOldF);
-                    }
-
-                    // Right icon: Native Segoe MDL2 Assets / Fluent icons from NavToolbar
-                    if (!g_hStockMdl2Font)
-                    {
-                        g_hStockMdl2Font = CreateMdl2IconFont(9.5f, FW_NORMAL);
-                    }
-
-                    RECT rcIcon = { rc.right - 26, rc.top, rc.right - 4, rc.bottom };
-                    SetBkMode(hMemDC, TRANSPARENT);
-                    HGDIOBJ hOldIconFont = SelectObject(hMemDC, g_hStockMdl2Font ? g_hStockMdl2Font : (HFONT)GetStockObject(DEFAULT_GUI_FONT));
-
-                    if (hasText)
-                    {
-                        POINT ptCursor;
-                        GetCursorPos(&ptCursor);
-                        ScreenToClient(hWnd, &ptCursor);
-                        bool hoverClear = PtInRect(&rcIcon, ptCursor);
-
-                        // Draw Clear '✕' (\xE711) button
-                        SetTextColor(hMemDC, hoverClear ? RGB(255, 255, 255) : RGB(200, 200, 200));
-                        DrawTextW(hMemDC, L"\xE711", -1, &rcIcon, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-                    }
-                    else
-                    {
-                        // Draw Search Glass facing leftwards (horizontally flipped around icon center)
-                        SetTextColor(hMemDC, RGB(180, 180, 185));
-                        int prevMode = SetGraphicsMode(hMemDC, GM_ADVANCED);
-                        float cx = (rcIcon.left + rcIcon.right) / 2.0f;
-                        XFORM xf = { -1.0f, 0.0f, 0.0f, 1.0f, 2.0f * cx, 0.0f };
-                        SetWorldTransform(hMemDC, &xf);
-
-                        DrawTextW(hMemDC, L"\xE721", -1, &rcIcon, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-
-                        ModifyWorldTransform(hMemDC, NULL, MWT_IDENTITY);
-                        SetGraphicsMode(hMemDC, prevMode);
-                    }
-
-                    SelectObject(hMemDC, hOldIconFont);
-                }
-
-                // 6. Draw focused accent light blue bottom line (Windows 11 Fluent edit highlight with curved corners)
-                bool isReadOnly = (GetWindowLongPtr(hWnd, GWL_STYLE) & ES_READONLY) != 0;
-                if (focused && !isReadOnly && isEnabled)
-                {
-                    g.SetClip(&boxPath);
-                    Gdiplus::SolidBrush accentBrush(Gdiplus::Color(255, 96, 205, 255));
-                    g.FillRectangle(&accentBrush, 0.0f, (Gdiplus::REAL)height - 3.0f, (Gdiplus::REAL)width, 3.0f);
-                    g.ResetClip();
-
-                    // Re-stroke border so accent line integrates seamlessly with 1px border
-                    g.DrawPath(&penBorder, &boxPath);
-                }
-
-                // 7. Blit entire frame to screen in one single operation
-                BitBlt(hdc, 0, 0, width, height, hMemDC, 0, 0, SRCCOPY);
-
-                SelectObject(hMemDC, hOldBmp);
-                DeleteObject(hMemBmp);
-                DeleteDC(hMemDC);
-            }
-        }
-        EndPaint(hWnd, &ps);
-        return 0;
-    }
-
-    case WM_NCDESTROY:
-        RemoveWindowSubclass(hWnd, ModernEditSubclassProc, uIdSubclass);
-        break;
-    }
-    return DefSubclassProc(hWnd, uMsg, wParam, lParam);
-}
 
 // SectionUnitsHeaderSubclassProc – Fluent Card Header Bar for Consist Units
 static bool s_hoverDelUnitsBtn = false;
@@ -4144,7 +3976,8 @@ void PopulateAssetGridPane(int paneIdx, CustomTreeNode* hSelected)
             }
 
             BOOL isMatch = FALSE;
-            if (hSelected == g_pNodeEnginesAll && item.szExtension == L".eng") isMatch = TRUE;
+            if (hSelected == g_pNodeAllStock) isMatch = TRUE;
+            else if (hSelected == g_pNodeEnginesAll && item.szExtension == L".eng") isMatch = TRUE;
             else if (hSelected == g_pNodeWagonsAll && item.szExtension == L".wag") isMatch = TRUE;
             else if (hSelected == g_pNodeDiesel && item.szCategory == L"Diesel") isMatch = TRUE;
             else if (hSelected == g_pNodeElectric && item.szCategory == L"Electric") isMatch = TRUE;
@@ -4436,7 +4269,7 @@ void ShowFilterPopup(HWND hWndList, int colIndex)
             }
         }
         else if (colIndex == 2) allOptions = { L"0-9", L"A-H", L"I-P", L"Q-Z", L"Other" };
-        else if (colIndex == 3) allOptions = { L"Healthy", L"Corrupted Stock", L"Corrupted Shape", L"Missing Shape" };
+        else if (colIndex == 3) allOptions = { L"Healthy", L"Healthy (OR)", L"Corrupted Stock", L"Corrupted Shape", L"Missing Shape" };
     }
     else if (hWndList == g_hEditorUnitList)
     {
@@ -5010,8 +4843,14 @@ static void SetSelectedConsistUnitIndices(const std::vector<int>& unitIndices)
     g_EditorUnitList.SetSelectedIndices(matchingRows);
 }
 
+static void RefreshConsistUnitsHeaderLabel();
+
 static void UpdateUnitPreviewFromSelected()
 {
+    if (g_ActivePane == PANE_WORKSPACE)
+    {
+        RefreshConsistUnitsHeaderLabel();
+    }
     if (!g_hUnitPreviewCard) return;
 
     if (g_ActivePane == PANE_STOCK)
@@ -5213,6 +5052,17 @@ static void RefreshEditorUnitList(bool preserveSelection)
             if (!MatchLetterFilter(unit.parentDir, filters5)) continue;
         }
 
+        if (!g_szEditorUnitSearchQuery.empty())
+        {
+            if (!StringContainsIgnoreCase(unit.uid, g_szEditorUnitSearchQuery) &&
+                !StringContainsIgnoreCase(unitType, g_szEditorUnitSearchQuery) &&
+                !StringContainsIgnoreCase(unitStatus, g_szEditorUnitSearchQuery) &&
+                !StringContainsIgnoreCase(unit.parentDir, g_szEditorUnitSearchQuery))
+            {
+                continue;
+            }
+        }
+
         g_EditorUnitList.AddItem({ unitNo, unit.uid, unitType, unitStatus, unitOrient, unit.parentDir });
 
         int rowIndex = g_EditorUnitList.GetItemCount() - 1;
@@ -5251,9 +5101,9 @@ static void RefreshEditorUnitList(bool preserveSelection)
             if (isUnitBroken) broken++;
         }
 
-        wchar_t szUnitsText[128];
-        swprintf_s(szUnitsText, 128, L"Consist Units [ Total Units: %d • Broken: %d ]", total, broken);
-        SetWindowTextW(g_hSectionUnits, szUnitsText);
+        g_LastUnitsTotal = total;
+        g_LastUnitsBroken = broken;
+        RefreshConsistUnitsHeaderLabel();
 
         if (g_hVisualConsistView)
         {
@@ -5293,6 +5143,22 @@ static void RefreshEditorUnitList(bool preserveSelection)
     UpdateUnitPreviewFromSelected();
 }
 
+static void RefreshConsistUnitsHeaderLabel()
+{
+    if (!g_hSectionUnits) return;
+    int selected = (int)GetSelectedConsistUnitIndices().size();
+    wchar_t szUnitsText[160];
+    if (selected > 0)
+    {
+        swprintf_s(szUnitsText, 160, L"Consist Units [ Total Units: %d • Broken: %d • Selected: %d ]", g_LastUnitsTotal, g_LastUnitsBroken, selected);
+    }
+    else
+    {
+        swprintf_s(szUnitsText, 160, L"Consist Units [ Total Units: %d • Broken: %d ]", g_LastUnitsTotal, g_LastUnitsBroken);
+    }
+    SetWindowTextW(g_hSectionUnits, szUnitsText);
+}
+
 static void UpdateConsistUnitsHeaderAndViews()
 {
     if (g_hSectionUnits)
@@ -5323,9 +5189,9 @@ static void UpdateConsistUnitsHeaderAndViews()
             if (isUnitBroken) broken++;
         }
 
-        wchar_t szUnitsText[128];
-        swprintf_s(szUnitsText, 128, L"Consist Units [ Total Units: %d • Broken: %d ]", total, broken);
-        SetWindowTextW(g_hSectionUnits, szUnitsText);
+        g_LastUnitsTotal = total;
+        g_LastUnitsBroken = broken;
+        RefreshConsistUnitsHeaderLabel();
 
         if (g_hVisualConsistView)
         {
@@ -7684,6 +7550,7 @@ static void LoadAndDisplayConsist(HWND hWnd, const std::wstring& filename)
             if (g_hEditorPane)       ShowWindow(g_hEditorPane,      SW_HIDE);
             if (g_hSectionTrainCfg)  ShowWindow(g_hSectionTrainCfg, SW_HIDE);
             if (g_hSectionUnits)     ShowWindow(g_hSectionUnits,    SW_HIDE);
+            if (g_hEditorUnitSearch) ShowWindow(g_hEditorUnitSearch, SW_HIDE);
             if (g_hLabelFileName)    ShowWindow(g_hLabelFileName,   SW_HIDE);
             if (g_hEditFileName)     ShowWindow(g_hEditFileName,    SW_HIDE);
             if (g_hLabelTrainCfgId)  ShowWindow(g_hLabelTrainCfgId, SW_HIDE);
@@ -7710,6 +7577,8 @@ static void LoadAndDisplayConsist(HWND hWnd, const std::wstring& filename)
 
             if (g_hSectionTrainCfg)  ShowWindow(g_hSectionTrainCfg, isClassicView ? SW_HIDE : SW_SHOW);
             if (g_hSectionUnits)     ShowWindow(g_hSectionUnits,    isClassicView ? SW_HIDE : SW_SHOW);
+        if (g_hEditorUnitSearch) ShowWindow(g_hEditorUnitSearch, isClassicView ? SW_HIDE : SW_SHOW);
+            if (g_hEditorUnitSearch) ShowWindow(g_hEditorUnitSearch, isClassicView ? SW_HIDE : SW_SHOW);
             if (g_hLabelFileName)    ShowWindow(g_hLabelFileName,   SW_HIDE);
             if (g_hEditFileName)     ShowWindow(g_hEditFileName,    SW_HIDE);
             if (g_hLabelTrainCfgId)  ShowWindow(g_hLabelTrainCfgId, isClassicView ? SW_HIDE : SW_SHOW);
@@ -7917,6 +7786,7 @@ static void LoadAndDisplayActivityConsist(HWND hWnd, int consistIndex)
         if (g_hEditorPane)       ShowWindow(g_hEditorPane,      SW_HIDE);
         if (g_hSectionTrainCfg)  ShowWindow(g_hSectionTrainCfg, isClassicView ? SW_HIDE : SW_SHOW);
         if (g_hSectionUnits)     ShowWindow(g_hSectionUnits,    isClassicView ? SW_HIDE : SW_SHOW);
+        if (g_hEditorUnitSearch) ShowWindow(g_hEditorUnitSearch, isClassicView ? SW_HIDE : SW_SHOW);
         if (g_hLabelFileName)    ShowWindow(g_hLabelFileName,   SW_HIDE);
         if (g_hEditFileName)     ShowWindow(g_hEditFileName,    SW_HIDE);
         if (g_hLabelTrainCfgId)  ShowWindow(g_hLabelTrainCfgId, isClassicView ? SW_HIDE : SW_SHOW);
@@ -8020,6 +7890,43 @@ static void LoadAndDisplayActivityConsist(HWND hWnd, int consistIndex)
     }
 }
 
+
+// Authoritative single-source-of-truth sync between g_ConsistList selection and the Editor Workspace
+void SyncWorkspaceToSelectedConsist(HWND hWnd)
+{
+    int sel = g_ConsistList.GetSelectedIndex();
+    if (sel < 0)
+    {
+        ResetConsistEditorWorkspace(hWnd);
+        return;
+    }
+
+    if (g_ActiveTab == 0)
+    {
+        std::wstring filename = g_ConsistList.GetCellText(sel, 4);
+        if (!filename.empty())
+        {
+            LoadAndDisplayConsist(hWnd, filename);
+        }
+        else
+        {
+            ResetConsistEditorWorkspace(hWnd);
+        }
+    }
+    else if (g_ActiveTab == 1)
+    {
+        std::wstring idxStr = g_ConsistList.GetCellText(sel, 4);
+        int consistIdx = idxStr.empty() ? sel : _wtoi(idxStr.c_str());
+        if (consistIdx >= 0 && consistIdx < (int)g_CurrentActivityData.consists.size())
+        {
+            LoadAndDisplayActivityConsist(hWnd, consistIdx);
+        }
+        else
+        {
+            ResetConsistEditorWorkspace(hWnd);
+        }
+    }
+}
 
 static void ActionCreateNewConsist(HWND hWnd)
 {
@@ -8584,6 +8491,18 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
             SetWindowSubclass(g_hConsistHeader, ConsistHeaderSubclassProc, 4, 0);
         }
 
+        g_hConsistSearchEdit = CreateWindowExW(
+            0, L"EDIT", L"",
+            WS_CHILD | WS_VISIBLE | ES_LEFT | ES_AUTOHSCROLL | ES_MULTILINE,
+            0, 179, 600, 26,
+            hWnd, (HMENU)IDC_CONSIST_SEARCH, hInst, NULL
+        );
+        if (g_hConsistSearchEdit)
+        {
+            ModernEdit_Attach(g_hConsistSearchEdit, false, true, false, false, true);
+            SendMessageW(g_hConsistSearchEdit, EM_SETCUEBANNER, TRUE, (LPARAM)L"Search...");
+        }
+
         // 5. Create Top Deck: Consist ListView (Custom Control)
         g_hConsistList = g_ConsistList.Create(hWnd, 0, 148, 600, 200, IDC_CONSISTLIST);
         if (g_hConsistList)
@@ -8700,8 +8619,7 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
             );
             if (g_hPaneSearchEdit[k])
             {
-                SetWindowSubclass(g_hPaneSearchEdit[k], ModernEditSubclassProc, 40 + k, 0);
-                SendMessage(g_hPaneSearchEdit[k], EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, MAKELPARAM(8, 26));
+                ModernEdit_Attach(g_hPaneSearchEdit[k], false, true, false, false, true);
                 SendMessageW(g_hPaneSearchEdit[k], EM_SETCUEBANNER, TRUE, (LPARAM)L"Search...");
                 ShowWindow(g_hPaneSearchEdit[k], SW_HIDE);
             }
@@ -8731,8 +8649,7 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
         );
         if (g_hSoundSearchEdit)
         {
-            SetWindowSubclass(g_hSoundSearchEdit, ModernEditSubclassProc, 45, 0);
-            SendMessage(g_hSoundSearchEdit, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, MAKELPARAM(8, 26));
+            ModernEdit_Attach(g_hSoundSearchEdit, false, true, false, false, true);
             SendMessageW(g_hSoundSearchEdit, EM_SETCUEBANNER, TRUE, (LPARAM)L"Search .sms sound files in TRAINSET...");
             ShowWindow(g_hSoundSearchEdit, SW_HIDE);
         }
@@ -8885,6 +8802,16 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
         if (g_hSectionUnits)
             SetWindowSubclass(g_hSectionUnits, SectionUnitsHeaderSubclassProc, 17, 0);
 
+        g_hEditorUnitSearch = CreateWindowExW(
+            0, L"EDIT", L"",
+            WS_CHILD | ES_LEFT | ES_AUTOHSCROLL | ES_MULTILINE,
+            0, 0, 0, 0, hWnd, (HMENU)IDC_ED_UNIT_SEARCH, hInst, NULL);
+        if (g_hEditorUnitSearch)
+        {
+            ModernEdit_Attach(g_hEditorUnitSearch, false, true, false, false, true);
+            SendMessageW(g_hEditorUnitSearch, EM_SETCUEBANNER, TRUE, (LPARAM)L"Search units...");
+        }
+
         // Unit list table
         g_hEditorUnitList = g_EditorUnitList.Create(hWnd, 0, 0, 0, 0, IDC_ED_UNITLIST);
         if (g_hEditorUnitList)
@@ -8982,6 +8909,7 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
         if (hUIFont)
         {
             if (g_hConsistHeader)    SendMessage(g_hConsistHeader,   WM_SETFONT, (WPARAM)hUIFont, MAKELPARAM(TRUE, 0));
+            if (g_hConsistSearchEdit) SendMessage(g_hConsistSearchEdit, WM_SETFONT, (WPARAM)hUIFont, MAKELPARAM(TRUE, 0));
             if (g_hConsistList)      SendMessage(g_hConsistList,     WM_SETFONT, (WPARAM)hUIFont, MAKELPARAM(TRUE, 0));
             if (g_hRouteTree)        g_RouteTreeView.SetFont(hUIFont);
             if (g_hStockHeader)      SendMessage(g_hStockHeader,     WM_SETFONT, (WPARAM)hUIFont, MAKELPARAM(TRUE, 0));
@@ -9023,6 +8951,8 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
                 SendMessage(g_hSectionMetrics,  WM_SETFONT, (WPARAM)hSectionFont, MAKELPARAM(TRUE, 0));
             if (g_hSectionUnits && hSectionFont)
                 SendMessage(g_hSectionUnits,    WM_SETFONT, (WPARAM)hSectionFont, MAKELPARAM(TRUE, 0));
+            if (g_hEditorUnitSearch)
+                SendMessage(g_hEditorUnitSearch, WM_SETFONT, (WPARAM)hUIFont, MAKELPARAM(TRUE, 0));
         }
 
         if (bLoaded)
@@ -9072,6 +9002,18 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
 
     case WM_KEYDOWN:
     {
+        // Let focused EDIT controls handle their own text-editing shortcuts (Ctrl+Z, Ctrl+Y, Ctrl+A, Ctrl+C/X/V, Delete)
+        HWND hFocusedCtrl = GetFocus();
+        if (hFocusedCtrl && IsWindow(hFocusedCtrl))
+        {
+            wchar_t clsName[32] = { 0 };
+            GetClassNameW(hFocusedCtrl, clsName, 32);
+            if (_wcsicmp(clsName, L"Edit") == 0)
+            {
+                break;
+            }
+        }
+
         bool bCtrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
         bool bShift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
         bool bAlt = (GetKeyState(VK_MENU) & 0x8000) != 0;
@@ -9444,6 +9386,28 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
 
         if (wmEvent == EN_CHANGE)
         {
+            if (wmId == IDC_CONSIST_SEARCH && g_hConsistSearchEdit)
+            {
+                wchar_t buf[256] = { 0 };
+                GetWindowTextW(g_hConsistSearchEdit, buf, 256);
+                g_szConsistSearchQuery = buf;
+                InvalidateRect(g_hConsistSearchEdit, NULL, FALSE);
+                UpdateWindow(g_hConsistSearchEdit);
+                PopulateConsistListFromCache();
+                return 0;
+            }
+
+            if (wmId == IDC_ED_UNIT_SEARCH && g_hEditorUnitSearch)
+            {
+                wchar_t buf[256] = { 0 };
+                GetWindowTextW(g_hEditorUnitSearch, buf, 256);
+                g_szEditorUnitSearchQuery = buf;
+                InvalidateRect(g_hEditorUnitSearch, NULL, FALSE);
+                UpdateWindow(g_hEditorUnitSearch);
+                RefreshEditorUnitList(true);
+                return 0;
+            }
+
             if (wmId == IDC_SOUND_SEARCH && g_hSoundSearchEdit)
             {
                 wchar_t buf[256] = { 0 };
@@ -9662,39 +9626,11 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
         HWND hwndEdit = (HWND)lParam;
         // Restyle consist-editor fields
         if (hwndEdit == g_hEditFileName || hwndEdit == g_hEditTrainCfgId || hwndEdit == g_hEditTrainName || hwndEdit == g_hEditMaxVelocity || hwndEdit == g_hEditPerfFactor ||
-            hwndEdit == g_hEditMetricMass || hwndEdit == g_hEditMetricLength || hwndEdit == g_hEditMetricPower || hwndEdit == g_hEditMetricRatio)
+            hwndEdit == g_hEditMetricMass || hwndEdit == g_hEditMetricLength || hwndEdit == g_hEditMetricPower || hwndEdit == g_hEditMetricRatio ||
+            hwndEdit == g_hEditorUnitSearch || hwndEdit == g_hConsistSearchEdit ||
+            hwndEdit == g_hPaneSearchEdit[0] || hwndEdit == g_hPaneSearchEdit[1] || hwndEdit == g_hPaneSearchEdit[2] || hwndEdit == g_hSoundSearchEdit)
         {
             return ModernEdit_OnCtlColor(hdc, hwndEdit);
-        }
-        // Restyle multi-pane search edit fields
-        if (hwndEdit == g_hPaneSearchEdit[0] || hwndEdit == g_hPaneSearchEdit[1] || hwndEdit == g_hPaneSearchEdit[2] || hwndEdit == g_hSoundSearchEdit)
-        {
-            bool isEnabled = IsWindowEnabled(hwndEdit) != FALSE;
-            COLORREF clrBg;
-            COLORREF clrText;
-            if (!isEnabled)
-            {
-                clrBg = RGB(26, 26, 26);
-                clrText = RGB(100, 100, 110);
-            }
-            else
-            {
-                clrBg = (hwndEdit == g_hFocusedEdit) ? RGB(30, 30, 30) : ((hwndEdit == g_hHoveredEdit) ? RGB(45, 45, 45) : RGB(38, 38, 38));
-                clrText = UITheme::TextPrimary;
-            }
-            SetBkMode(hdc, OPAQUE);
-            SetBkColor(hdc, clrBg);
-            SetTextColor(hdc, clrText);
-
-            static HBRUSH hbrEditDisabled = CreateSolidBrush(RGB(26, 26, 26));
-            static HBRUSH hbrEditFocused  = CreateSolidBrush(RGB(30, 30, 30));
-            static HBRUSH hbrEditHovered  = CreateSolidBrush(RGB(45, 45, 45));
-            static HBRUSH hbrEditNormal   = CreateSolidBrush(RGB(38, 38, 38));
-
-            if (!isEnabled) return (LRESULT)hbrEditDisabled;
-            if (hwndEdit == g_hFocusedEdit) return (LRESULT)hbrEditFocused;
-            if (hwndEdit == g_hHoveredEdit) return (LRESULT)hbrEditHovered;
-            return (LRESULT)hbrEditNormal;
         }
         // Generic dark-mode colouring for any other edit controls
         SetTextColor(hdc, UITheme::TextPrimary);
@@ -9970,6 +9906,7 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
         if (g_ActivePane == PANE_CONSIST)
         {
             g_szConsistSearchQuery = szSearch;
+            if (g_hConsistSearchEdit) SetWindowTextW(g_hConsistSearchEdit, szSearch);
             if (!g_ScannedConsistsCache.empty())
             {
                 PopulateConsistListFromCache();
@@ -10647,12 +10584,17 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
                 g_RouteTreeView.SetBounds(0, paneY + 29, g_wCategorySplit, g_hConsistSplit - 29);
                 g_RouteTreeView.Show(true);
             }
+            int xConsist = g_wCategorySplit + 9;
+            int wConsistList = wTreeSplitWidth - xConsist;
+            if (wConsistList < 50) wConsistList = 50;
+            if (g_hConsistSearchEdit != NULL)
+            {
+                SetWindowPos(g_hConsistSearchEdit, NULL, xConsist, paneY + 29, wConsistList, 26, SWP_NOZORDER);
+                ShowWindow(g_hConsistSearchEdit, SW_SHOW);
+            }
             if (g_hConsistList != NULL)
             {
-                int xConsist = g_wCategorySplit + 9;
-                int wConsistList = wTreeSplitWidth - xConsist;
-                if (wConsistList < 50) wConsistList = 50;
-                SetWindowPos(g_hConsistList, NULL, xConsist, paneY + 29, wConsistList, g_hConsistSplit - 29, SWP_NOZORDER | SWP_NOCOPYBITS);
+                SetWindowPos(g_hConsistList, NULL, xConsist, paneY + 57, wConsistList, (std::max)(40, g_hConsistSplit - 57), SWP_NOZORDER | SWP_NOCOPYBITS);
                 ShowWindow(g_hConsistList, SW_SHOW);
             }
         }
@@ -10662,9 +10604,14 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
             {
                 g_RouteTreeView.Show(false);
             }
+            if (g_hConsistSearchEdit != NULL)
+            {
+                SetWindowPos(g_hConsistSearchEdit, NULL, 0, paneY + 29, wTreeSplitWidth, 26, SWP_NOZORDER);
+                ShowWindow(g_hConsistSearchEdit, SW_SHOW);
+            }
             if (g_hConsistList != NULL)
             {
-                SetWindowPos(g_hConsistList, NULL, 0, paneY + 29, wTreeSplitWidth, g_hConsistSplit - 29, SWP_NOZORDER | SWP_NOCOPYBITS);
+                SetWindowPos(g_hConsistList, NULL, 0, paneY + 57, wTreeSplitWidth, (std::max)(40, g_hConsistSplit - 57), SWP_NOZORDER | SWP_NOCOPYBITS);
                 ShowWindow(g_hConsistList, SW_SHOW);
             }
         }
@@ -10752,13 +10699,13 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
             int wAsset = wTreeSplitWidth - xAsset;
             if (wAsset < 50) wAsset = 50;
 
-            // Show and position Search Edit for Single mode (Pane 0)
-            int searchW = wAsset - RIGHT_MARGIN;
+            // Show and position Search Edit for Single mode (Pane 0) flush to splitter
+            int searchW = wAsset;
             if (searchW < 50) searchW = 50;
             if (g_hPaneSearchEdit[0])
             {
-                SetWindowPos(g_hPaneSearchEdit[0], NULL, xAsset, contentY + 2, searchW, HEADER_BAR_H - 4, SWP_NOZORDER | SWP_NOCOPYBITS | SWP_SHOWWINDOW);
-                RECT rcFmt = { 8, 3, searchW - 26, HEADER_BAR_H - 4 - 3 };
+                SetWindowPos(g_hPaneSearchEdit[0], NULL, xAsset, contentY, searchW, HEADER_BAR_H, SWP_NOZORDER | SWP_NOCOPYBITS | SWP_SHOWWINDOW);
+                RECT rcFmt = { 8, 4, searchW - 26, HEADER_BAR_H - 4 };
                 SendMessage(g_hPaneSearchEdit[0], EM_SETRECT, 0, (LPARAM)&rcFmt);
                 SendMessage(g_hPaneSearchEdit[0], EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, MAKELPARAM(8, 26));
                 InvalidateRect(g_hPaneSearchEdit[0], NULL, TRUE);
@@ -10974,6 +10921,7 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
             if (g_hEditMetricRatio)   ShowWindow(g_hEditMetricRatio, SW_HIDE);
             if (g_hUnitPreviewCard)   ShowWindow(g_hUnitPreviewCard, SW_HIDE);
             if (g_hSectionUnits)      ShowWindow(g_hSectionUnits, SW_HIDE);
+            if (g_hEditorUnitSearch)  ShowWindow(g_hEditorUnitSearch, SW_HIDE);
             if (g_hEditorUnitList)    ShowWindow(g_hEditorUnitList, SW_HIDE);
 
             if (g_hRollingStockStudio)
@@ -11047,6 +10995,8 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
                 if (g_hLabelPerfFactor)  ShowWindow(g_hLabelPerfFactor,  SW_HIDE);
                 if (g_hEditPerfFactor)   ShowWindow(g_hEditPerfFactor,   SW_HIDE);
                 if (g_hSectionUnits)     ShowWindow(g_hSectionUnits,     SW_HIDE);
+        if (g_hEditorUnitSearch) ShowWindow(g_hEditorUnitSearch, SW_HIDE);
+            if (g_hEditorUnitSearch) ShowWindow(g_hEditorUnitSearch, SW_HIDE);
                 if (g_hSectionMetrics)   ShowWindow(g_hSectionMetrics,   SW_HIDE);
                 if (g_hEditMetricMass)   ShowWindow(g_hEditMetricMass,    SW_HIDE);
                 if (g_hEditMetricLength) ShowWindow(g_hEditMetricLength,  SW_HIDE);
@@ -11113,6 +11063,7 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
             // Re-show Studio Grid specific controls (they were hidden in Classic View)
             if (g_hSectionTrainCfg) ShowWindow(g_hSectionTrainCfg, SW_SHOW);
             if (g_hSectionUnits)    ShowWindow(g_hSectionUnits,    SW_SHOW);
+            if (g_hEditorUnitSearch) ShowWindow(g_hEditorUnitSearch, SW_SHOW);
             if (g_hLabelTrainCfgId) ShowWindow(g_hLabelTrainCfgId, SW_SHOW);
             if (g_hEditTrainCfgId)  ShowWindow(g_hEditTrainCfgId,  SW_SHOW);
 
@@ -11265,17 +11216,22 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
             // "Consist Units" section header (integrated 28px card header bar)
             const int SEC_H_UNITS = 28;
             int bottomLimit = paneY + topAreaHeight - 12;
-            int tableHeight = bottomLimit - (curY + SEC_H_UNITS);
+            const int UNIT_SEARCH_H = 26;
+            int listTopY = curY + SEC_H_UNITS + UNIT_SEARCH_H;
+            int tableHeight = bottomLimit - listTopY;
             if (tableHeight < 50) tableHeight = 50;
 
-            // Full dynamic width for Consist Unit Table
+            // Full dynamic width for Consist Unit Table + Search bar (flush unified card)
             int tableW = edW;
 
             if (g_hSectionUnits)
                 SetWindowPos(g_hSectionUnits, NULL, edX, curY, tableW, SEC_H_UNITS, SWP_NOZORDER);
 
+            if (g_hEditorUnitSearch)
+                SetWindowPos(g_hEditorUnitSearch, NULL, edX, curY + SEC_H_UNITS, tableW, UNIT_SEARCH_H, SWP_NOZORDER);
+
             if (g_hEditorUnitList)
-                SetWindowPos(g_hEditorUnitList, NULL, edX, curY + SEC_H_UNITS, tableW, tableHeight, SWP_NOZORDER);
+                SetWindowPos(g_hEditorUnitList, NULL, edX, listTopY, tableW, tableHeight, SWP_NOZORDER);
         }
         break;
 
@@ -11995,6 +11951,11 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
                         std::wstring altExt = u.isEngine ? L".wag" : L".eng";
                         std::wstring p1 = g_szBasePath + L"\\TRAINS\\TRAINSET\\" + u.parentDir + L"\\" + u.uid + ext;
                         std::wstring p2 = g_szBasePath + L"\\TRAINS\\TRAINSET\\" + u.parentDir + L"\\" + u.uid + altExt;
+                        {
+                            std::lock_guard<std::mutex> lock(g_HealthyStockMetaMutex);
+                            g_HealthyStockMetaCache.erase(p1);
+                            g_HealthyStockMetaCache.erase(p2);
+                        }
                         StockSpecReader::ClearStockCacheForPath(p1);
                         StockSpecReader::ClearStockCacheForPath(p2);
                         StockSpecReader::StockSpec spec = StockSpecReader::ReadFullSpec(p1, g_szBasePath);
@@ -12004,6 +11965,8 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
                         }
                     }
                 }
+                UpdateConsistUnitRowsInPlace(selIndices);
+                UpdateUnitPreviewFromSelected();
                 EvaluateAndUpdateConsistStatus(g_szCurrentConsistFile, g_LoadedConsistUnits, true);
                 int selConsistRow = g_ConsistList.GetSelectedIndex();
                 if (selConsistRow >= 0)
@@ -12012,7 +11975,6 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
                     g_ConsistList.SetCellText(selConsistRow, 2, st);
                     g_ConsistList.Invalidate();
                 }
-                InvalidateRect(g_hEditorUnitList, NULL, FALSE);
                 if (g_hVisualConsistView) InvalidateRect(g_hVisualConsistView, NULL, FALSE);
                 break;
             }
@@ -13167,6 +13129,36 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
         return 0;
     }
 
+    case WM_APP_ACT_HEALTH_READY:
+    {
+        ActivityHealthBatchResult* pRes = (ActivityHealthBatchResult*)lParam;
+        if (pRes)
+        {
+            if (pRes->genId == g_ActivityHealthGen.load() && g_ActiveTab == 1)
+            {
+                int listCount = g_ConsistList.GetItemCount();
+                int brokenCount = 0;
+                for (int r = 0; r < listCount; ++r)
+                {
+                    std::wstring idxStr = g_ConsistList.GetCellText(r, 4);
+                    int cIdx = idxStr.empty() ? r : _wtoi(idxStr.c_str());
+                    if (cIdx >= 0 && cIdx < (int)pRes->statuses.size() && cIdx < (int)g_CurrentActivityData.consists.size())
+                    {
+                        g_CurrentActivityData.consists[cIdx].isBroken = pRes->isBrokenFlags[cIdx];
+                        if (pRes->isBrokenFlags[cIdx])
+                        {
+                            brokenCount++;
+                            g_InitiallyBrokenConsists.insert(g_CurrentActivityFilePath + L"#" + g_CurrentActivityData.consists[cIdx].id);
+                        }
+                        g_ConsistList.SetCellText(r, 2, pRes->statuses[cIdx]);
+                    }
+                }
+                g_ConsistList.Invalidate();
+            }
+            delete pRes;
+        }
+        return 0;
+    }
     case WM_DESTROY:
         if (g_hVisualConsistView && IsWindow(g_hVisualConsistView))
         {
