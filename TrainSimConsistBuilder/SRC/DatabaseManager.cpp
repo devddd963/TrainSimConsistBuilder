@@ -786,7 +786,7 @@ namespace DatabaseManager
         {
             for (const auto& group : groups)
             {
-                std::string uName = WideToUtf8(group.name);
+                std::string uName = WideToUtf8(group.category + L"\x1F" + group.name);
                 std::wstring wPayload = SerializeReplacementGroup(group);
                 std::string uPayload = WideToUtf8(wPayload);
 

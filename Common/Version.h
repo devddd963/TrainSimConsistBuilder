@@ -10,9 +10,9 @@
 #define TSCB_VERSION_PATCH          6
 #define TSCB_VERSION_REVISION       0
 
-#define TSCB_BUILD_NUMBER           99316
-#define TSCB_BUILD_NUMBER_STR       "99316"
-#define TSCB_BUILD_NUMBER_WSTR     L"99316"
+#define TSCB_BUILD_NUMBER           99319 
+#define TSCB_BUILD_NUMBER_STR       "99319 "
+#define TSCB_BUILD_NUMBER_WSTR     L"99319"
 
 #define TSCB_FILEVERSION_NUM        9,3,6,0
 #define TSCB_PRODUCTVERSION_NUM     9,3,6,0
