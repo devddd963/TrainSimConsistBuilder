@@ -251,6 +251,7 @@ struct UnitPreviewState
 
     bool isOrbiting = false;
     bool isPanning = false;
+    bool preserveCameraOnNextLoad = false;
     POINT lastMousePt = { 0, 0 };
 
     bool autoRotate = true;
@@ -878,6 +879,16 @@ static LRESULT CALLBACK PreviewViewportProc(HWND hWnd, UINT uMsg, WPARAM wParam,
         break;
     }
 
+    case WM_KEYDOWN:
+    {
+        if (wParam == VK_F5 && pState && pState->hWnd)
+        {
+            UnitPreviewCard_Reload(pState->hWnd);
+            return 0;
+        }
+        break;
+    }
+
     case WM_LBUTTONDOWN:
     {
         if (!pState) break;
@@ -1371,6 +1382,16 @@ static LRESULT CALLBACK UnitPreviewCardProc(HWND hWnd, UINT uMsg, WPARAM wParam,
         break;
     }
 
+    case WM_KEYDOWN:
+    {
+        if (wParam == VK_F5 && pState && pState->hWnd)
+        {
+            UnitPreviewCard_Reload(pState->hWnd);
+            return 0;
+        }
+        break;
+    }
+
     case WM_LBUTTONDOWN:
     {
         if (!pState) break;
@@ -1580,10 +1601,14 @@ static LRESULT CALLBACK UnitPreviewCardProc(HWND hWnd, UINT uMsg, WPARAM wParam,
                         pState->compositeStock.radius = sqrtf(dx * dx + dy * dy + dz * dz) * 0.5f;
                     }
 
-                    pState->camTarget = pState->compositeStock.center;
-                    pState->camDistance = CalculateOptimalPreviewDistance(pState);
-                    pState->camYaw = -45.0f;
-                    pState->camPitch = 15.0f;
+                    if (!pState->preserveCameraOnNextLoad)
+                    {
+                        pState->camTarget = pState->compositeStock.center;
+                        pState->camDistance = CalculateOptimalPreviewDistance(pState);
+                        pState->camYaw = -45.0f;
+                        pState->camPitch = 15.0f;
+                    }
+                    pState->preserveCameraOnNextLoad = false;
 
                     RebuildTrackMesh(pState);
                 }
@@ -1862,6 +1887,53 @@ void UnitPreviewCard_SetUnit(
 
     if (pState->hHudWnd) InvalidateRect(pState->hHudWnd, NULL, FALSE);
     InvalidateRect(hWnd, NULL, TRUE);
+}
+
+void UnitPreviewCard_Reload(HWND hWnd)
+{
+    if (!hWnd || !IsWindow(hWnd)) return;
+    UnitPreviewState* pState = (UnitPreviewState*)GetWindowLongPtrW(hWnd, GWLP_USERDATA);
+    if (!pState || pState->currentUnitPath.empty()) return;
+
+    if (pState->pTextureLoader)
+    {
+        pState->pTextureLoader->ClearCache();
+    }
+    TextureLoader::ClearGlobalCPUCache();
+
+    std::wstring savedPath = pState->currentUnitPath;
+    std::wstring savedBase = pState->currentBasePath;
+    bool savedFlip = pState->isFlipped;
+    std::wstring savedDisp = pState->displayName;
+    std::wstring savedType = pState->typeName;
+
+    pState->preserveCameraOnNextLoad = true;
+    pState->hasModel = false;
+    pState->isLoading = false;
+
+    UnitPreviewCard_SetUnit(hWnd, savedPath, savedBase, savedFlip, savedDisp, savedType);
+}
+
+void UnitPreviewCard_OnAssetChanged(HWND hWnd, const std::wstring& changedPath)
+{
+    if (!hWnd || !IsWindow(hWnd) || changedPath.empty()) return;
+    UnitPreviewState* pState = (UnitPreviewState*)GetWindowLongPtrW(hWnd, GWLP_USERDATA);
+    if (!pState || pState->currentUnitPath.empty()) return;
+
+    size_t unitSlash = pState->currentUnitPath.find_last_of(L"\\/");
+    std::wstring unitDir = (unitSlash != std::wstring::npos) ? pState->currentUnitPath.substr(0, unitSlash) : L"";
+    if (unitDir.empty()) return;
+
+    std::wstring lowUnitDir = unitDir;
+    std::wstring lowChanged = changedPath;
+    for (wchar_t& c : lowUnitDir) c = towlower(c);
+    for (wchar_t& c : lowChanged) c = towlower(c);
+
+    // Trigger reload if the changed file is inside the active unit's folder (or subfolder like OpenRails/ or INCS/)
+    if (lowChanged.rfind(lowUnitDir + L"\\", 0) == 0 || lowChanged.rfind(lowUnitDir + L"/", 0) == 0)
+    {
+        UnitPreviewCard_Reload(hWnd);
+    }
 }
 
 void UnitPreviewCard_Clear(HWND hWnd)

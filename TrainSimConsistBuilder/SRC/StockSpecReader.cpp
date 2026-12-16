@@ -1573,23 +1573,7 @@ namespace StockSpecReader
                 }
                 else
                 {
-                    std::wstring lowFile = ToLowerWide(spec.fileName + L" " + spec.folderName);
-                    if (lowFile.find(L"wap") != std::wstring::npos || lowFile.find(L"wag") != std::wstring::npos || lowFile.find(L"wam") != std::wstring::npos || lowFile.find(L"wcam") != std::wstring::npos || lowFile.find(L"elec") != std::wstring::npos)
-                    {
-                        spec.category = L"Electric";
-                    }
-                    else if (lowFile.find(L"wdg") != std::wstring::npos || lowFile.find(L"wdp") != std::wstring::npos || lowFile.find(L"wdm") != std::wstring::npos || lowFile.find(L"wds") != std::wstring::npos || lowFile.find(L"diesel") != std::wstring::npos)
-                    {
-                        spec.category = L"Diesel";
-                    }
-                    else if (lowFile.find(L"steam") != std::wstring::npos || lowFile.find(L"wp") != std::wstring::npos || lowFile.find(L"wg") != std::wstring::npos || lowFile.find(L"yp") != std::wstring::npos || lowFile.find(L"yg") != std::wstring::npos)
-                    {
-                        spec.category = L"Steam";
-                    }
-                    else
-                    {
-                        spec.category = L"Unresolved";
-                    }
+                    spec.category = L"Uncategorized";
                 }
             }
             else // .wag
@@ -1602,14 +1586,7 @@ namespace StockSpecReader
                 {
                     std::wstring lowFile = ToLowerWide(spec.fileName + L" " + spec.folderName);
                     if (lowFile.find(L"tender") != std::wstring::npos) spec.category = L"Tender";
-                    else if (lowFile.find(L"lhb") != std::wstring::npos || lowFile.find(L"icf") != std::wstring::npos || lowFile.find(L"coach") != std::wstring::npos || lowFile.find(L"sl") != std::wstring::npos || lowFile.find(L"3a") != std::wstring::npos || lowFile.find(L"2a") != std::wstring::npos || lowFile.find(L"pass") != std::wstring::npos)
-                    {
-                        spec.category = L"Passenger";
-                    }
-                    else
-                    {
-                        spec.category = L"Unresolved";
-                    }
+                    else spec.category = L"Uncategorized";
                 }
             }
         }

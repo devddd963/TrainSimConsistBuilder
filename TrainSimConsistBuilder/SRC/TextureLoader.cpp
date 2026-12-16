@@ -1218,6 +1218,15 @@ void TextureLoader::ClearGlobalCPUCache()
     s_cpuDecodedCache.clear();
 }
 
+void TextureLoader::EvictFromGlobalCPUCache(const std::wstring& fullPath)
+{
+    if (fullPath.empty()) return;
+    std::wstring key = fullPath;
+    for (wchar_t& c : key) c = towlower(c);
+    std::lock_guard<std::mutex> lock(s_cpuCacheMutex);
+    s_cpuDecodedCache.erase(key);
+}
+
 void TextureLoader::PredecodeTexturesCPU(const std::wstring& shapeDir, const std::vector<std::wstring>& imageNames, const std::atomic<bool>* pCancelToken)
 {
     if (shapeDir.empty() || imageNames.empty()) return;

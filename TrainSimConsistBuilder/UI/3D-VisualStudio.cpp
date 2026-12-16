@@ -7,6 +7,7 @@
 #include "NavToolbar.h"
 #include "CustomTreeView.h"
 #include "CustomDropDownMenu.h"
+#include "ModernEditControl.h"
 #include "ModernMessageBox.h"
 #include "UITheme.h"
 #include "../SRC/AppLogging.h"
@@ -24,6 +25,7 @@
 #include <d3dcompiler.h>
 #include <DirectXMath.h>
 #include <vector>
+#include <unordered_set>
 #include <sstream>
 #include <iomanip>
 #include <algorithm>
@@ -60,7 +62,7 @@
 #define WM_VS_TEXTURES_READY       (WM_USER + 204)
 #define WM_VS_LOAD_FILE_EXTERNAL   (WM_USER + 205)
 #define SUBCLASS_TREE_ID 0x5C01
-#define TIMER_TREE_FAYT_TIMEOUT 0x5C03
+#define IDC_STUDIO_TREE_SEARCH     2101
 #define TIMER_VIEWPORT_NAV 0x5C05
 #define TIMER_ANIM_PLAYBACK 0x5C07
 
@@ -146,16 +148,8 @@ struct VisualStudioState
     // Tree View Root Node
     CustomTreeNode* pTreeRootNode = nullptr;
 
-    // TreeView Floating FAYT (Find-As-You-Type) Search State
-    bool bTreeFaytActive = false;
-    std::wstring treeFaytQuery;
-    std::vector<CustomTreeNode*> treeFaytMatches;
-    int treeFaytMatchIndex = -1;
-    RECT rcFaytPill = { 0 };
-    RECT rcFaytPrevBtn = { 0 };
-    RECT rcFaytNextBtn = { 0 };
-    RECT rcFaytCloseBtn = { 0 };
-    int treeFaytHoverBtn = 0; // 0=none, 1=prev, 2=next, 3=close
+    // TreeView Search Edit Bar
+    HWND hTreeSearchEdit = NULL;
 
     // Fonts
     HFONT hFontTitle = NULL;
@@ -170,7 +164,6 @@ struct VisualStudioState
     RECT rcRibbon = { 0 };
     RECT rcSidebar = { 0 };
     RECT rcSplitter = { 0 };
-    RECT rcFaytDock = { 0 };
     RECT rcViewport = { 0 };
     RECT rcFooter = { 0 };
 
@@ -216,10 +209,12 @@ struct VisualStudioState
     std::unique_ptr<TextureLoader> pTextureLoader;
     ParsedShape             currentShape;
     CompositeStockUnit      compositeStock;
+    std::unordered_set<std::wstring> disabledTextures;
 
     // Async Background Shape Loading
     std::atomic<uint64_t>   activeLoadTaskId = 0;
     bool                    isLoadingShape = false;
+    bool                    preserveCameraOnNextLoad = false;
     std::wstring            loadingShapeName;
     double                  shapeLoadTimeMs = 0.0;
 
@@ -334,6 +329,7 @@ static void InitRibbonButtons(VisualStudioState* pState)
         { 8, L"\xE80A", L"Ground Grid", true, true },
         { 9, L"\xE768", L"Play Anim", true, false },
         { 10, L"\xE895", L"Restart Anim", false, false },
+        { 12, L"\xEB9F", L"Textures \x25BE", false, false },
         { 11, L"\xE8B8", L"Animations \x25BE", false, false }
     };
 }
@@ -364,6 +360,7 @@ static void RecalculateViewerLayout(VisualStudioState* pState, int width, int he
     auto getButtonWidth = [](int id, bool compact) -> int {
         if (compact) {
             if (id == 11) return 112;
+            if (id == 12) return 102;
             if (id == 10) return 92;
             if (id == 9)  return 86;
             if (id == 8)  return 88;
@@ -374,6 +371,7 @@ static void RecalculateViewerLayout(VisualStudioState* pState, int width, int he
             return 76;
         }
         if (id == 11) return 132;
+        if (id == 12) return 118;
         if (id == 10) return 106;
         if (id == 9)  return 98;
         if (id == 8)  return 102;
@@ -442,16 +440,15 @@ static void RecalculateViewerLayout(VisualStudioState* pState, int width, int he
     int footerH = 26;
     int contentH = (std::max)(100, height - contentTop - footerH);
 
-    int faytH = pState->bTreeFaytActive ? 36 : 0;
-    int treeH = (std::max)(40, contentH - faytH);
+    int searchH = 24;
+    int treeH = (std::max)(40, contentH - searchH);
 
     pState->rcSidebar = { 0, contentTop, sidebarW, contentTop + contentH };
     pState->rcSplitter = { sidebarW, contentTop, sidebarW + splitterW, contentTop + contentH };
-    pState->rcFaytDock = { 0, contentTop + contentH - faytH, sidebarW, contentTop + contentH };
     pState->rcViewport = { sidebarW + splitterW, contentTop, width, contentTop + contentH };
     pState->rcFooter = { 0, height - footerH, width, height };
 
-    HDWP hdwp = BeginDeferWindowPos(4);
+    HDWP hdwp = BeginDeferWindowPos(5);
     if (hdwp)
     {
         if (pState->hTitleBar && IsWindow(pState->hTitleBar))
@@ -462,9 +459,13 @@ static void RecalculateViewerLayout(VisualStudioState* pState, int width, int he
         {
             hdwp = DeferWindowPos(hdwp, pState->hNavToolbar, NULL, 0, 66, width, 44, SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS);
         }
+        if (pState->hTreeSearchEdit && IsWindow(pState->hTreeSearchEdit))
+        {
+            hdwp = DeferWindowPos(hdwp, pState->hTreeSearchEdit, NULL, 0, contentTop, sidebarW, searchH, SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS);
+        }
         if (pState->assetTree.GetHWND())
         {
-            hdwp = DeferWindowPos(hdwp, pState->assetTree.GetHWND(), NULL, 0, contentTop, sidebarW, treeH, SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS);
+            hdwp = DeferWindowPos(hdwp, pState->assetTree.GetHWND(), NULL, 0, contentTop + searchH, sidebarW, treeH, SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS);
         }
         if (pState->hViewportWnd && IsWindow(pState->hViewportWnd))
         {
@@ -478,8 +479,10 @@ static void RecalculateViewerLayout(VisualStudioState* pState, int width, int he
             SetWindowPos(pState->hTitleBar, NULL, 0, 0, width, 66, SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_NOCOPYBITS);
         if (pState->hNavToolbar && IsWindow(pState->hNavToolbar))
             SetWindowPos(pState->hNavToolbar, NULL, 0, 66, width, 44, SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS);
+        if (pState->hTreeSearchEdit && IsWindow(pState->hTreeSearchEdit))
+            SetWindowPos(pState->hTreeSearchEdit, NULL, 0, contentTop, sidebarW, searchH, SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS);
         if (pState->assetTree.GetHWND())
-            SetWindowPos(pState->assetTree.GetHWND(), NULL, 0, contentTop, sidebarW, treeH, SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS);
+            SetWindowPos(pState->assetTree.GetHWND(), NULL, 0, contentTop + searchH, sidebarW, treeH, SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS);
         if (pState->hViewportWnd && IsWindow(pState->hViewportWnd))
             SetWindowPos(pState->hViewportWnd, NULL, sidebarW + splitterW, contentTop, width - (sidebarW + splitterW), contentH, SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS);
     }
@@ -722,247 +725,6 @@ static void PerformTreeSearch(VisualStudioState* pState, const std::wstring& que
     pState->assetTree.Invalidate();
 }
 
-// -------------------------------------------------------------
-// Dedicated Sidebar Find-As-You-Type (FAYT) Search Box
-// -------------------------------------------------------------
-static void CollectAllTreeNodes(CustomTreeNode* node, std::vector<CustomTreeNode*>& outNodes)
-{
-    if (!node) return;
-    outNodes.push_back(node);
-    for (auto* child : node->children)
-    {
-        CollectAllTreeNodes(child, outNodes);
-    }
-}
-
-static void UpdateTreeFaytMatches(VisualStudioState* pState)
-{
-    if (!pState) return;
-    pState->treeFaytMatches.clear();
-    pState->treeFaytMatchIndex = -1;
-
-    if (pState->treeFaytQuery.empty() || !pState->pTreeRootNode)
-    {
-        pState->assetTree.Invalidate();
-        return;
-    }
-
-    std::vector<CustomTreeNode*> allNodes;
-    CollectAllTreeNodes(pState->pTreeRootNode, allNodes);
-
-    for (auto* node : allNodes)
-    {
-        if (StrStrIW(node->text.c_str(), pState->treeFaytQuery.c_str()) != NULL)
-        {
-            pState->treeFaytMatches.push_back(node);
-        }
-    }
-
-    if (!pState->treeFaytMatches.empty())
-    {
-        pState->treeFaytMatchIndex = 0;
-        CustomTreeNode* match = pState->treeFaytMatches[0];
-
-        CustomTreeNode* p = match->parent;
-        while (p)
-        {
-            pState->assetTree.ExpandNode(p, true);
-            p = p->parent;
-        }
-
-        pState->assetTree.SelectNode(match);
-        pState->assetTree.EnsureVisible(match);
-    }
-
-    pState->assetTree.Invalidate();
-}
-
-static void StartTreeFayt(VisualStudioState* pState, wchar_t initialChar)
-{
-    if (!pState) return;
-    pState->bTreeFaytActive = true;
-    pState->treeFaytQuery = (initialChar >= 32) ? std::wstring(1, initialChar) : L"";
-
-    RECT rcClient;
-    GetClientRect(pState->hWnd, &rcClient);
-    RecalculateViewerLayout(pState, rcClient.right - rcClient.left, rcClient.bottom - rcClient.top);
-
-    UpdateTreeFaytMatches(pState);
-    SetTimer(pState->hWnd, TIMER_TREE_FAYT_TIMEOUT, 5000, NULL);
-    InvalidateRect(pState->hWnd, &pState->rcSidebar, FALSE);
-}
-
-static void CloseTreeFayt(VisualStudioState* pState)
-{
-    if (!pState || !pState->bTreeFaytActive) return;
-    pState->bTreeFaytActive = false;
-    pState->treeFaytQuery.clear();
-    pState->treeFaytMatches.clear();
-    pState->treeFaytMatchIndex = -1;
-    pState->treeFaytHoverBtn = 0;
-    KillTimer(pState->hWnd, TIMER_TREE_FAYT_TIMEOUT);
-
-    RECT rcClient;
-    GetClientRect(pState->hWnd, &rcClient);
-    RecalculateViewerLayout(pState, rcClient.right - rcClient.left, rcClient.bottom - rcClient.top);
-    InvalidateRect(pState->hWnd, &pState->rcSidebar, FALSE);
-}
-
-static void TreeFaytNext(VisualStudioState* pState)
-{
-    if (!pState || pState->treeFaytMatches.empty()) return;
-    pState->treeFaytMatchIndex = (pState->treeFaytMatchIndex + 1) % (int)pState->treeFaytMatches.size();
-    CustomTreeNode* match = pState->treeFaytMatches[pState->treeFaytMatchIndex];
-
-    CustomTreeNode* p = match->parent;
-    while (p)
-    {
-        pState->assetTree.ExpandNode(p, true);
-        p = p->parent;
-    }
-
-    pState->assetTree.SelectNode(match);
-    pState->assetTree.EnsureVisible(match);
-    SetTimer(pState->hWnd, TIMER_TREE_FAYT_TIMEOUT, 5000, NULL);
-    InvalidateRect(pState->hWnd, &pState->rcFaytDock, FALSE);
-}
-
-static void TreeFaytPrev(VisualStudioState* pState)
-{
-    if (!pState || pState->treeFaytMatches.empty()) return;
-    pState->treeFaytMatchIndex = (pState->treeFaytMatchIndex - 1 + (int)pState->treeFaytMatches.size()) % (int)pState->treeFaytMatches.size();
-    CustomTreeNode* match = pState->treeFaytMatches[pState->treeFaytMatchIndex];
-
-    CustomTreeNode* p = match->parent;
-    while (p)
-    {
-        pState->assetTree.ExpandNode(p, true);
-        p = p->parent;
-    }
-
-    pState->assetTree.SelectNode(match);
-    pState->assetTree.EnsureVisible(match);
-    SetTimer(pState->hWnd, TIMER_TREE_FAYT_TIMEOUT, 5000, NULL);
-    InvalidateRect(pState->hWnd, &pState->rcFaytDock, FALSE);
-}
-
-static void DrawFloatingTreeFaytPill(HDC hdc, VisualStudioState* pState)
-{
-    if (!pState || !pState->bTreeFaytActive) return;
-
-    RECT rcDock = pState->rcFaytDock;
-    int dockW = rcDock.right - rcDock.left;
-    int dockH = rcDock.bottom - rcDock.top;
-    if (dockW < 100 || dockH < 20) return;
-
-    // 1. Dedicated tray background
-    HBRUSH hbrDock = CreateSolidBrush(RGB(24, 24, 28));
-    FillRect(hdc, &rcDock, hbrDock);
-    DeleteObject(hbrDock);
-
-    // 2. Dedicated top divider line
-    HPEN hPenTop = CreatePen(PS_SOLID, 1, RGB(48, 48, 56));
-    HPEN hOldPen = (HPEN)SelectObject(hdc, hPenTop);
-    MoveToEx(hdc, rcDock.left, rcDock.top, NULL);
-    LineTo(hdc, rcDock.right, rcDock.top);
-    SelectObject(hdc, hOldPen);
-    DeleteObject(hPenTop);
-
-    // 3. Search Pill
-    int marginX = 6;
-    int marginY = 4;
-    RECT rcPill = { rcDock.left + marginX, rcDock.top + marginY, rcDock.right - marginX, rcDock.bottom - marginY };
-    pState->rcFaytPill = rcPill;
-
-    COLORREF pillBg = RGB(34, 34, 40);
-    COLORREF pillBorder = RGB(0, 150, 255);
-    HBRUSH hbrPill = CreateSolidBrush(pillBg);
-    HPEN hPenPill = CreatePen(PS_SOLID, 1, pillBorder);
-    HGDIOBJ oldBr = SelectObject(hdc, hbrPill);
-    HGDIOBJ oldPenP = SelectObject(hdc, hPenPill);
-
-    RoundRect(hdc, rcPill.left, rcPill.top, rcPill.right, rcPill.bottom, 6, 6);
-
-    SelectObject(hdc, oldBr);
-    SelectObject(hdc, oldPenP);
-    DeleteObject(hbrPill);
-    DeleteObject(hPenPill);
-
-    int btnW = 18;
-    int btnH = 18;
-    int btnY = rcPill.top + ((rcPill.bottom - rcPill.top) - btnH) / 2;
-
-    int rightEdge = rcPill.right - 4;
-    pState->rcFaytCloseBtn = { rightEdge - btnW, btnY, rightEdge, btnY + btnH };
-    rightEdge -= (btnW + 2);
-    pState->rcFaytNextBtn = { rightEdge - btnW, btnY, rightEdge, btnY + btnH };
-    rightEdge -= (btnW + 2);
-    pState->rcFaytPrevBtn = { rightEdge - btnW, btnY, rightEdge, btnY + btnH };
-    rightEdge -= 4;
-
-    // Search Icon 🔍
-    RECT rcIcon = { rcPill.left + 4, rcPill.top, rcPill.left + 22, rcPill.bottom };
-    HFONT hIconFont = pState->hFontIconSmall ? pState->hFontIconSmall : (HFONT)GetStockObject(DEFAULT_GUI_FONT);
-    HFONT hOldFont = (HFONT)SelectObject(hdc, hIconFont);
-    SetBkMode(hdc, TRANSPARENT);
-    SetTextColor(hdc, RGB(0, 160, 255));
-    DrawTextW(hdc, L"\xE721", -1, &rcIcon, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-
-    auto drawBtn = [&](const RECT& rcBtn, int btnId, const wchar_t* glyph) {
-        bool isHover = (pState->treeFaytHoverBtn == btnId);
-        if (isHover)
-        {
-            HBRUSH hHoverBr = CreateSolidBrush(RGB(55, 55, 68));
-            HPEN hHoverPen = CreatePen(PS_SOLID, 1, RGB(80, 80, 95));
-            HGDIOBJ ob = SelectObject(hdc, hHoverBr);
-            HGDIOBJ op = SelectObject(hdc, hHoverPen);
-            RoundRect(hdc, rcBtn.left, rcBtn.top, rcBtn.right, rcBtn.bottom, 4, 4);
-            SelectObject(hdc, ob);
-            SelectObject(hdc, op);
-            DeleteObject(hHoverBr);
-            DeleteObject(hHoverPen);
-        }
-        SetTextColor(hdc, isHover ? RGB(255, 255, 255) : RGB(180, 180, 190));
-        DrawTextW(hdc, glyph, -1, const_cast<RECT*>(&rcBtn), DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-    };
-
-    drawBtn(pState->rcFaytPrevBtn, 1, L"\xE70E");  // Chevron Up ▲
-    drawBtn(pState->rcFaytNextBtn, 2, L"\xE70D");  // Chevron Down ▼
-    drawBtn(pState->rcFaytCloseBtn, 3, L"\xE711"); // Close ✕
-
-    int textLeft = rcPill.left + 24;
-    int textRight = rightEdge;
-    if (textRight > textLeft)
-    {
-        std::wstring matchBadge;
-        COLORREF badgeCol = RGB(120, 180, 255);
-        if (pState->treeFaytMatches.empty())
-        {
-            matchBadge = L"0";
-            badgeCol = RGB(255, 110, 110);
-        }
-        else
-        {
-            matchBadge = std::to_wstring(pState->treeFaytMatchIndex + 1) + L"/" + std::to_wstring(pState->treeFaytMatches.size());
-        }
-
-        SelectObject(hdc, pState->hFontMain ? pState->hFontMain : (HFONT)GetStockObject(DEFAULT_GUI_FONT));
-        SIZE badgeSize = { 0 };
-        GetTextExtentPoint32W(hdc, matchBadge.c_str(), (int)matchBadge.length(), &badgeSize);
-
-        RECT rcBadge = { textRight - badgeSize.cx - 2, rcPill.top, textRight, rcPill.bottom };
-        SetTextColor(hdc, badgeCol);
-        DrawTextW(hdc, matchBadge.c_str(), -1, &rcBadge, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
-
-        RECT rcQuery = { textLeft, rcPill.top, rcBadge.left - 4, rcPill.bottom };
-        SetTextColor(hdc, pState->treeFaytQuery.empty() ? RGB(130, 130, 140) : RGB(245, 245, 245));
-        std::wstring displayText = pState->treeFaytQuery.empty() ? L"Search..." : pState->treeFaytQuery;
-        DrawTextW(hdc, displayText.c_str(), -1, &rcQuery, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-    }
-
-    SelectObject(hdc, hOldFont);
-}
-
 static LRESULT CALLBACK TreeSubclassProc(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lParam, UINT_PTR uIdSubclass, DWORD_PTR dwRefData)
 {
     VisualStudioState* pState = (VisualStudioState*)dwRefData;
@@ -993,84 +755,14 @@ static LRESULT CALLBACK TreeSubclassProc(HWND hWnd, UINT uMsg, WPARAM wParam, LP
         break;
     }
 
-    case WM_CHAR:
-    {
-        wchar_t ch = (wchar_t)wParam;
-        if (ch >= 32)
-        {
-            bool bCtrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
-            bool bAlt = (GetKeyState(VK_MENU) & 0x8000) != 0;
-            if (!bCtrl && !bAlt)
-            {
-                if (!pState->bTreeFaytActive)
-                {
-                    StartTreeFayt(pState, ch);
-                }
-                else
-                {
-                    pState->treeFaytQuery += ch;
-                    UpdateTreeFaytMatches(pState);
-                    SetTimer(pState->hWnd, TIMER_TREE_FAYT_TIMEOUT, 5000, NULL);
-                    InvalidateRect(pState->hWnd, &pState->rcFaytDock, FALSE);
-                }
-                return 0;
-            }
-        }
-        break;
-    }
-
     case WM_KEYDOWN:
     {
-        if (pState->bTreeFaytActive)
+        if (wParam == 'F' && (GetKeyState(VK_CONTROL) & 0x8000) != 0)
         {
-            if (wParam == VK_ESCAPE)
+            if (pState->hTreeSearchEdit && IsWindow(pState->hTreeSearchEdit))
             {
-                CloseTreeFayt(pState);
-                return 0;
-            }
-            else if (wParam == VK_BACK)
-            {
-                if (!pState->treeFaytQuery.empty())
-                {
-                    pState->treeFaytQuery.pop_back();
-                }
-                if (pState->treeFaytQuery.empty())
-                {
-                    CloseTreeFayt(pState);
-                }
-                else
-                {
-                    UpdateTreeFaytMatches(pState);
-                    SetTimer(pState->hWnd, TIMER_TREE_FAYT_TIMEOUT, 5000, NULL);
-                    InvalidateRect(pState->hWnd, &pState->rcFaytDock, FALSE);
-                }
-                return 0;
-            }
-            else if (wParam == VK_RETURN || wParam == VK_F3)
-            {
-                bool bShift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
-                if (bShift) TreeFaytPrev(pState);
-                else TreeFaytNext(pState);
-                return 0;
-            }
-        }
-        else if (wParam == 'F' && (GetKeyState(VK_CONTROL) & 0x8000) != 0)
-        {
-            StartTreeFayt(pState, 0);
-            return 0;
-        }
-        else if (wParam == VK_F3)
-        {
-            if (pState->treeFaytQuery.empty() && !pState->searchQuery.empty())
-            {
-                pState->treeFaytQuery = pState->searchQuery;
-            }
-            if (!pState->treeFaytQuery.empty())
-            {
-                StartTreeFayt(pState, 0);
-                bool bShift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
-                if (bShift) TreeFaytPrev(pState);
-                else TreeFaytNext(pState);
+                SetFocus(pState->hTreeSearchEdit);
+                SendMessageW(pState->hTreeSearchEdit, EM_SETSEL, 0, -1);
                 return 0;
             }
         }
@@ -1590,6 +1282,19 @@ static bool InitD3D11(HWND hViewportWnd, VisualStudioState* pState)
     return true;
 }
 
+static std::wstring MakeStudioTexKey(const std::wstring& groupKey, const std::wstring& texName)
+{
+    std::wstring k = groupKey + L"|" + texName;
+    for (wchar_t& c : k) c = towlower(c);
+    return k;
+}
+
+static bool IsStudioTexDisabled(const VisualStudioState* pState, const std::wstring& groupKey, const std::wstring& texName)
+{
+    if (!pState || pState->disabledTextures.empty() || texName.empty()) return false;
+    return pState->disabledTextures.count(MakeStudioTexKey(groupKey, texName)) > 0;
+}
+
 static void RenderViewport(VisualStudioState* pState)
 {
     if (!pState || !pState->pD3DContext || !pState->pSwapChain || !pState->pRenderTargetView) return;
@@ -1729,7 +1434,8 @@ static void RenderViewport(VisualStudioState* pState)
                 if (subMesh.indexCount == 0 || (subMesh.startIndex + subMesh.indexCount > pState->currentShape.indices.size())) continue;
                 if (!subMesh.isTransparent)
                 {
-                    ID3D11ShaderResourceView* srv = subMesh.pSRV ? subMesh.pSRV : pState->pTextureLoader->GetDefaultTexture();
+                    bool texDisabled = IsStudioTexDisabled(pState, L"main", subMesh.textureName);
+                    ID3D11ShaderResourceView* srv = (!texDisabled && subMesh.pSRV) ? subMesh.pSRV : pState->pTextureLoader->GetDefaultTexture();
                     pState->pD3DContext->PSSetShaderResources(0, 1, &srv);
                     pState->pD3DContext->DrawIndexed(subMesh.indexCount, subMesh.startIndex, 0);
                 }
@@ -1747,7 +1453,8 @@ static void RenderViewport(VisualStudioState* pState)
                 if (subMesh.indexCount == 0 || (subMesh.startIndex + subMesh.indexCount > pState->currentShape.indices.size())) continue;
                 if (subMesh.isTransparent && subMesh.isAlphaTest)
                 {
-                    ID3D11ShaderResourceView* srv = subMesh.pSRV ? subMesh.pSRV : pState->pTextureLoader->GetDefaultTexture();
+                    bool texDisabled = IsStudioTexDisabled(pState, L"main", subMesh.textureName);
+                    ID3D11ShaderResourceView* srv = (!texDisabled && subMesh.pSRV) ? subMesh.pSRV : pState->pTextureLoader->GetDefaultTexture();
                     pState->pD3DContext->PSSetShaderResources(0, 1, &srv);
                     pState->pD3DContext->DrawIndexed(subMesh.indexCount, subMesh.startIndex, 0);
                 }
@@ -1766,7 +1473,8 @@ static void RenderViewport(VisualStudioState* pState)
                 if (subMesh.indexCount == 0 || (subMesh.startIndex + subMesh.indexCount > pState->currentShape.indices.size())) continue;
                 if (subMesh.isTransparent && !subMesh.isAlphaTest)
                 {
-                    ID3D11ShaderResourceView* srv = subMesh.pSRV ? subMesh.pSRV : pState->pTextureLoader->GetDefaultTexture();
+                    bool texDisabled = IsStudioTexDisabled(pState, L"main", subMesh.textureName);
+                    ID3D11ShaderResourceView* srv = (!texDisabled && subMesh.pSRV) ? subMesh.pSRV : pState->pTextureLoader->GetDefaultTexture();
                     pState->pD3DContext->PSSetShaderResources(0, 1, &srv);
                     pState->pD3DContext->DrawIndexed(subMesh.indexCount, subMesh.startIndex, 0);
                 }
@@ -1786,9 +1494,11 @@ static void RenderViewport(VisualStudioState* pState)
         // Helper lambda to setup bone constants and draw submeshes for a specific pass filter
         auto RenderSubShapePass = [&](int passMode) // 0 = Opaque, 1 = AlphaTest, 2 = Smooth Trans
         {
-            for (const auto& sub : pState->compositeStock.subShapes)
+            for (size_t subIdx = 0; subIdx < pState->compositeStock.subShapes.size(); ++subIdx)
             {
+                const auto& sub = pState->compositeStock.subShapes[subIdx];
                 if (!sub || !sub->isLoaded || !sub->shape.isValid || !sub->shape.pVertexBuffer || !sub->shape.pIndexBuffer || sub->shape.indices.empty()) continue;
+                std::wstring groupKey = (subIdx == 0) ? L"main" : (L"fa_" + std::to_wstring(subIdx));
 
                 // Check if this subshape contains any submeshes matching this pass
                 bool hasMatching = false;
@@ -1850,7 +1560,8 @@ static void RenderViewport(VisualStudioState* pState)
                                  (passMode == 2 && sm.isTransparent && !sm.isAlphaTest);
                     if (match)
                     {
-                        ID3D11ShaderResourceView* srv = sm.pSRV ? sm.pSRV : (sub->pTextureLoader ? sub->pTextureLoader->GetDefaultTexture() : pState->pTextureLoader->GetDefaultTexture());
+                        bool texDisabled = IsStudioTexDisabled(pState, groupKey, sm.textureName);
+                        ID3D11ShaderResourceView* srv = (!texDisabled && sm.pSRV) ? sm.pSRV : (sub->pTextureLoader ? sub->pTextureLoader->GetDefaultTexture() : pState->pTextureLoader->GetDefaultTexture());
                         pState->pD3DContext->PSSetShaderResources(0, 1, &srv);
                         pState->pD3DContext->DrawIndexed(sm.indexCount, sm.startIndex, 0);
                     }
@@ -1920,6 +1631,12 @@ static void LoadShapeIntoViewportAsync(VisualStudioState* pState, const std::wst
 
     const wchar_t* ext = PathFindExtensionW(path.c_str());
     bool isStock = (pState->activeTab == 1) || (ext && (_wcsicmp(ext, L".wag") == 0 || _wcsicmp(ext, L".eng") == 0));
+    if (isStock) pState->stockFilePath = path;
+    else pState->shapeFilePath = path;
+    if (!pState->preserveCameraOnNextLoad)
+    {
+        pState->disabledTextures.clear();
+    }
 
     LOG_INFO_W(L"[3D-Studio] Initiating asynchronous model load: '%ls' (isStockVehicle: %ls)", path.c_str(), isStock ? L"YES" : L"NO");
 
@@ -2376,6 +2093,10 @@ static LRESULT CALLBACK ViewportProc(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM
                 RenderViewport(pState);
                 return 0;
 
+            case VK_F5:
+                VisualStudio_ReloadActive();
+                return 0;
+
             case 'P':
             {
                 pState->isAnimPlaying = !pState->isAnimPlaying;
@@ -2776,8 +2497,22 @@ static LRESULT CALLBACK Visual3DStudioProc(HWND hWnd, UINT uMsg, WPARAM wParam, 
             }
         });
 
-        // Attach subclass to TreeView for Floating FAYT Search Box
+        // Attach subclass to TreeView for hit-test & Ctrl+F focus
         SetWindowSubclass(pState->assetTree.GetHWND(), TreeSubclassProc, SUBCLASS_TREE_ID, (DWORD_PTR)pState);
+
+        // Tier 4 Top-Left: ModernEditControl Search Bar above TreeView
+        pState->hTreeSearchEdit = CreateWindowExW(
+            0, L"EDIT", L"",
+            WS_CHILD | WS_VISIBLE | ES_LEFT | ES_AUTOHSCROLL | ES_MULTILINE,
+            0, 148, curSidebarW, 24,
+            hWnd, (HMENU)(INT_PTR)IDC_STUDIO_TREE_SEARCH, GetModuleHandleW(NULL), NULL
+        );
+        if (pState->hTreeSearchEdit)
+        {
+            SendMessageW(pState->hTreeSearchEdit, WM_SETFONT, (WPARAM)pState->hFontMain, TRUE);
+            ModernEdit_Attach(pState->hTreeSearchEdit, false, true, false, false, true);
+            SendMessageW(pState->hTreeSearchEdit, EM_SETCUEBANNER, TRUE, (LPARAM)L"Search...");
+        }
 
         // Tier 4 Right: Create Child Viewport Window
         WNDCLASSEXW wcv = { 0 };
@@ -3103,6 +2838,11 @@ static LRESULT CALLBACK Visual3DStudioProc(HWND hWnd, UINT uMsg, WPARAM wParam, 
             DestroyWindow(hWnd);
             return 0;
         }
+        if (wParam == VK_F5)
+        {
+            VisualStudio_ReloadActive();
+            return 0;
+        }
         if (pState && pState->hViewportWnd && IsWindow(pState->hViewportWnd))
         {
             HWND hFocus = GetFocus();
@@ -3149,9 +2889,13 @@ static LRESULT CALLBACK Visual3DStudioProc(HWND hWnd, UINT uMsg, WPARAM wParam, 
                 double gpuTimeMs = (double)(tEnd.QuadPart - tStart.QuadPart) * 1000.0 / (double)freq.QuadPart;
                 pState->shapeLoadTimeMs = pResult->parseTimeMs + gpuTimeMs;
 
-                pState->camTarget = pState->currentShape.center;
-                pState->camDistance = (pState->currentShape.radius > 0.1f) ? (pState->currentShape.radius * 2.2f) : 20.0f;
-                if (pState->camDistance < 2.0f) pState->camDistance = 2.0f;
+                if (!pState->preserveCameraOnNextLoad)
+                {
+                    pState->camTarget = pState->currentShape.center;
+                    pState->camDistance = (pState->currentShape.radius > 0.1f) ? (pState->currentShape.radius * 2.2f) : 20.0f;
+                    if (pState->camDistance < 2.0f) pState->camDistance = 2.0f;
+                }
+                pState->preserveCameraOnNextLoad = false;
 
                 pState->animCurrentFrame = 0.0f;
                 pState->wheelSpinAngle = 0.0f;
@@ -3214,9 +2958,13 @@ static LRESULT CALLBACK Visual3DStudioProc(HWND hWnd, UINT uMsg, WPARAM wParam, 
                 double gpuTimeMs = (double)(tEnd.QuadPart - tStart.QuadPart) * 1000.0 / (double)freq.QuadPart;
                 pState->shapeLoadTimeMs = pResult->parseTimeMs + gpuTimeMs;
 
-                pState->camTarget = pState->compositeStock.center;
-                pState->camDistance = (pState->compositeStock.radius > 0.1f) ? (pState->compositeStock.radius * 2.2f) : 20.0f;
-                if (pState->camDistance < 2.0f) pState->camDistance = 2.0f;
+                if (!pState->preserveCameraOnNextLoad)
+                {
+                    pState->camTarget = pState->compositeStock.center;
+                    pState->camDistance = (pState->compositeStock.radius > 0.1f) ? (pState->compositeStock.radius * 2.2f) : 20.0f;
+                    if (pState->camDistance < 2.0f) pState->camDistance = 2.0f;
+                }
+                pState->preserveCameraOnNextLoad = false;
 
                 pState->animCurrentFrame = 0.0f;
                 pState->wheelSpinAngle = 0.0f;
@@ -3354,9 +3102,25 @@ static LRESULT CALLBACK Visual3DStudioProc(HWND hWnd, UINT uMsg, WPARAM wParam, 
             }
             return 0;
         }
-        if (pState && wParam == TIMER_TREE_FAYT_TIMEOUT)
+        break;
+    }
+
+    case WM_CTLCOLOREDIT:
+    {
+        if (pState && (HWND)lParam == pState->hTreeSearchEdit)
         {
-            CloseTreeFayt(pState);
+            return ModernEdit_OnCtlColor((HDC)wParam, (HWND)lParam);
+        }
+        break;
+    }
+
+    case WM_COMMAND:
+    {
+        if (pState && LOWORD(wParam) == IDC_STUDIO_TREE_SEARCH && HIWORD(wParam) == EN_CHANGE)
+        {
+            wchar_t buf[256] = { 0 };
+            GetWindowTextW(pState->hTreeSearchEdit, buf, 256);
+            PerformTreeSearch(pState, buf);
             return 0;
         }
         break;
@@ -3391,23 +3155,6 @@ static LRESULT CALLBACK Visual3DStudioProc(HWND hWnd, UINT uMsg, WPARAM wParam, 
             pState->dragSidebarStartW = pState->sidebarWidth;
             SetCursor(LoadCursor(NULL, IDC_SIZEWE));
             InvalidateRect(hWnd, &pState->rcSplitter, FALSE);
-            return 0;
-        }
-
-        if (pState->bTreeFaytActive && PtInRect(&pState->rcFaytDock, pt))
-        {
-            if (PtInRect(&pState->rcFaytPrevBtn, pt))
-            {
-                TreeFaytPrev(pState);
-            }
-            else if (PtInRect(&pState->rcFaytNextBtn, pt))
-            {
-                TreeFaytNext(pState);
-            }
-            else if (PtInRect(&pState->rcFaytCloseBtn, pt))
-            {
-                CloseTreeFayt(pState);
-            }
             return 0;
         }
 
@@ -3526,6 +3273,99 @@ static LRESULT CALLBACK Visual3DStudioProc(HWND hWnd, UINT uMsg, WPARAM wParam, 
                         pState->animPingPongDir = 1.0f;
                         RenderViewport(pState);
                         InvalidateRect(hWnd, &pState->rcFooter, FALSE);
+                    }
+                    else if (btn.id == 12) // Textures Dropdown Menu (Shape Hierarchy / ORTSFreightAnims)
+                    {
+                        std::vector<DropDownItem> items;
+                        int nextItemId = 1;
+
+                        auto collectUniqueTextures = [](const ParsedShape& shape) -> std::vector<std::wstring> {
+                            std::vector<std::wstring> out;
+                            std::unordered_set<std::wstring> seen;
+                            auto addTex = [&](const std::wstring& t) {
+                                if (t.empty()) return;
+                                std::wstring low = t;
+                                for (wchar_t& c : low) c = towlower(c);
+                                if (seen.insert(low).second) out.push_back(t);
+                            };
+                            for (const auto& img : shape.rawImageNames) addTex(img);
+                            for (const auto& sm : shape.subMeshes) addTex(sm.textureName);
+                            return out;
+                        };
+
+                        auto appendTextureGroup = [&](const std::wstring& groupTitle, const std::wstring& groupKey, const std::wstring& iconGlyph, const std::vector<std::wstring>& texList, bool collapsedByDefault) {
+                            if (texList.empty()) return;
+                            int checkedCount = 0;
+                            for (const auto& t : texList)
+                            {
+                                if (!IsStudioTexDisabled(pState, groupKey, t)) checkedCount++;
+                            }
+                            bool allChecked = (checkedCount == (int)texList.size());
+                            bool isIndeterminate = (checkedCount > 0 && checkedCount < (int)texList.size());
+                            items.push_back(DropDownItem::GroupHeader(groupTitle, iconGlyph, (int)texList.size(), collapsedByDefault, nextItemId++, allChecked, isIndeterminate, L"", L"", 0, groupKey));
+
+                            for (const auto& t : texList)
+                            {
+                                bool isChecked = !IsStudioTexDisabled(pState, groupKey, t);
+                                items.push_back(DropDownItem::Action(nextItemId++, L"\xEB9F", t, L"", isChecked, true, groupKey, L"", 1));
+                            }
+                        };
+
+                        if (pState->activeTab == 0 && pState->currentShape.isValid)
+                        {
+                            auto texList = collectUniqueTextures(pState->currentShape);
+                            std::wstring shapeName = std::filesystem::path(pState->shapeFilePath).filename().wstring();
+                            if (shapeName.empty()) shapeName = L"Shape Textures";
+                            appendTextureGroup(shapeName, L"main", L"\xEB9F", texList, false);
+                        }
+                        else if (pState->activeTab == 1 && pState->compositeStock.isValid && !pState->compositeStock.subShapes.empty())
+                        {
+                            const auto& mainSub = pState->compositeStock.subShapes[0];
+                            if (mainSub && mainSub->shape.isValid)
+                            {
+                                auto mainTexList = collectUniqueTextures(mainSub->shape);
+                                std::wstring mainName = std::filesystem::path(mainSub->shapePath).filename().wstring();
+                                if (mainName.empty()) mainName = L"Main Shape";
+                                appendTextureGroup(mainName, L"main", L"\xEB9F", mainTexList, false);
+                            }
+
+                            if (pState->compositeStock.subShapes.size() > 1)
+                            {
+                                items.push_back(DropDownItem::Header(0, L"\xE8B7", L"ORTSFreightAnims (" + std::to_wstring(pState->compositeStock.subShapes.size() - 1) + L")"));
+                                for (size_t subIdx = 1; subIdx < pState->compositeStock.subShapes.size(); ++subIdx)
+                                {
+                                    const auto& sub = pState->compositeStock.subShapes[subIdx];
+                                    if (!sub || !sub->shape.isValid) continue;
+                                    auto faTexList = collectUniqueTextures(sub->shape);
+                                    std::wstring faName = std::filesystem::path(sub->shapePath).filename().wstring();
+                                    if (faName.empty()) faName = L"FreightAnim #" + std::to_wstring(subIdx);
+                                    std::wstring gKey = L"fa_" + std::to_wstring(subIdx);
+                                    appendTextureGroup(faName, gKey, L"\xE8B7", faTexList, true /* collapsed by default */);
+                                }
+                            }
+                        }
+
+                        if (!items.empty())
+                        {
+                            CustomDropDownMenu::ShowMultiSelect(
+                                hWnd,
+                                btn.rc,
+                                items,
+                                [pState](const std::vector<DropDownItem>& updatedItems) {
+                                    for (const auto& it : updatedItems)
+                                    {
+                                        if (!it.isHeader && !it.isSeparator && !it.group.empty())
+                                        {
+                                            std::wstring key = MakeStudioTexKey(it.group, it.text);
+                                            if (it.isChecked) pState->disabledTextures.erase(key);
+                                            else pState->disabledTextures.insert(key);
+                                        }
+                                    }
+                                    RenderViewport(pState);
+                                },
+                                280
+                            );
+                        }
                     }
                     else if (btn.id == 11) // Animations Dropdown Menu
                     {
@@ -3728,20 +3568,6 @@ static LRESULT CALLBACK Visual3DStudioProc(HWND hWnd, UINT uMsg, WPARAM wParam, 
             SetCursor(LoadCursor(NULL, IDC_SIZEWE));
         }
 
-        if (pState->bTreeFaytActive)
-        {
-            int newHover = 0;
-            if (PtInRect(&pState->rcFaytPrevBtn, pt)) newHover = 1;
-            else if (PtInRect(&pState->rcFaytNextBtn, pt)) newHover = 2;
-            else if (PtInRect(&pState->rcFaytCloseBtn, pt)) newHover = 3;
-
-            if (newHover != pState->treeFaytHoverBtn)
-            {
-                pState->treeFaytHoverBtn = newHover;
-                InvalidateRect(hWnd, &pState->rcFaytDock, FALSE);
-            }
-        }
-
         bool needRepaintRibbon = false;
         for (auto& btn : pState->ribbonButtons)
         {
@@ -3859,12 +3685,6 @@ static LRESULT CALLBACK Visual3DStudioProc(HWND hWnd, UINT uMsg, WPARAM wParam, 
         LineTo(hdcMem, pState->rcSplitter.right - 1, pState->rcSplitter.bottom);
         SelectObject(hdcMem, hOldP3);
         DeleteObject(hPenSplitter);
-
-        // Draw dedicated FAYT search dock bar if active
-        if (pState->bTreeFaytActive)
-        {
-            DrawFloatingTreeFaytPill(hdcMem, pState);
-        }
 
         // 3. Footer Status Bar
         HBRUSH hbrFooter = CreateSolidBrush(VisualStudioTheme::FooterBg);
@@ -4037,8 +3857,6 @@ static LRESULT CALLBACK Visual3DStudioProc(HWND hWnd, UINT uMsg, WPARAM wParam, 
         if (s_hActiveStudioWnd == hWnd) s_hActiveStudioWnd = NULL;
         if (pState)
         {
-            KillTimer(hWnd, TIMER_TREE_FAYT_TIMEOUT);
-
             if (pState->assetTree.GetHWND())
             {
                 RemoveWindowSubclass(pState->assetTree.GetHWND(), TreeSubclassProc, SUBCLASS_TREE_ID);
@@ -4241,4 +4059,47 @@ void Show3DVisualStudioDialog(HWND hWndParent, const std::wstring& filePath, con
 void ShowShapeViewerDialog(HWND hWndParent, const std::wstring& filePath, const std::wstring& basePath)
 {
     Show3DVisualStudioDialog(hWndParent, filePath, basePath);
+}
+
+void VisualStudio_ReloadActive()
+{
+    if (!s_hActiveStudioWnd || !IsWindow(s_hActiveStudioWnd)) return;
+    VisualStudioState* pState = (VisualStudioState*)GetWindowLongPtrW(s_hActiveStudioWnd, GWLP_USERDATA);
+    if (!pState) return;
+
+    std::wstring activePath = (pState->activeTab == 1) ? pState->stockFilePath : pState->shapeFilePath;
+    if (activePath.empty()) return;
+
+    if (pState->pTextureLoader)
+    {
+        pState->pTextureLoader->ClearCache();
+    }
+    TextureLoader::ClearGlobalCPUCache();
+
+    pState->preserveCameraOnNextLoad = true;
+    LoadShapeIntoViewportAsync(pState, activePath);
+}
+
+void VisualStudio_OnAssetChanged(const std::wstring& changedPath)
+{
+    if (changedPath.empty() || !s_hActiveStudioWnd || !IsWindow(s_hActiveStudioWnd)) return;
+    VisualStudioState* pState = (VisualStudioState*)GetWindowLongPtrW(s_hActiveStudioWnd, GWLP_USERDATA);
+    if (!pState) return;
+
+    std::wstring activePath = (pState->activeTab == 1) ? pState->stockFilePath : pState->shapeFilePath;
+    if (activePath.empty()) return;
+
+    size_t slash = activePath.find_last_of(L"\\/");
+    if (slash == std::wstring::npos) return;
+    std::wstring activeDir = activePath.substr(0, slash);
+
+    std::wstring lowDir = activeDir;
+    std::wstring lowChanged = changedPath;
+    for (wchar_t& c : lowDir) c = towlower(c);
+    for (wchar_t& c : lowChanged) c = towlower(c);
+
+    if (lowChanged.rfind(lowDir + L"\\", 0) == 0 || lowChanged.rfind(lowDir + L"/", 0) == 0)
+    {
+        VisualStudio_ReloadActive();
+    }
 }

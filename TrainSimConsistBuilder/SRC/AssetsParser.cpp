@@ -556,7 +556,7 @@ static StockItem ParseStockFileToItem(
         }
         else
         {
-            category = L"Diesel";
+            category = L"Uncategorized";
             ParseDieselDetails(outPower, outMass, details);
         }
     }
@@ -572,9 +572,14 @@ static StockItem ParseStockFileToItem(
             category = L"Passenger";
             ParsePassengerDetails(outMass, details);
         }
-        else
+        else if (typeLower.find(L"freight") != std::wstring::npos || typeLower.find(L"wagon") != std::wstring::npos)
         {
             category = L"Freight";
+            ParseFreightDetails(outMass, details);
+        }
+        else
+        {
+            category = L"Uncategorized";
             ParseFreightDetails(outMass, details);
         }
     }
@@ -756,42 +761,13 @@ DWORD WINAPI StockScannerThreadProc(LPVOID lpParam)
         basePath += L'\\';
     }
 
-    uint64_t currentSig = GetTrainsetSignature(basePath);
     std::wstring trainsetPath = basePath + L"TRAINS\\TRAINSET";
 
     std::unordered_map<std::wstring, StockItem> dbMap;
-    bool hasDbRecords = DatabaseManager::LoadStockMap(dbMap);
+    DatabaseManager::LoadStockMap(dbMap);
 
-    // If signature matches, DB has records, and rescan is NOT forced -> Instant match (<30ms)
-    if (!bForceRescan && hasDbRecords && !dbMap.empty())
-    {
-        std::wstring sigStr = DatabaseManager::GetSetting(L"TrainsetSignature", L"0");
-        uint64_t dbSig = 0;
-        try { dbSig = std::stoull(sigStr); } catch (...) { dbSig = 0; }
-
-        if (dbSig == currentSig && currentSig != 0)
-        {
-            EnterCriticalSection(&g_StockCacheCS);
-            g_StockCache.clear();
-            g_StockCache.reserve(dbMap.size());
-            for (auto& pair : dbMap)
-            {
-                g_StockCache.push_back(std::move(pair.second));
-            }
-            std::sort(g_StockCache.begin(), g_StockCache.end(), [](const StockItem& a, const StockItem& b) {
-                return _wcsicmp(a.szFileName.c_str(), b.szFileName.c_str()) < 0;
-            });
-            size_t total = g_StockCache.size();
-            LeaveCriticalSection(&g_StockCacheCS);
-
-            LOG_INFO("Loaded %zu rolling stock items instantly from SQLite database.", total);
-            PostMessageW(hWndParent, WM_STOCK_SCAN_COMPLETE, 0, 0);
-            return 0;
-        }
-    }
-
-    // Fast Kernel32 directory traverse across entire TRAINSET folder (~15-20ms)
-    LOG_INFO("Performing fast Kernel32 Incremental Sync for '%ls'...", basePath.c_str());
+    // Phase 1: Fast Kernel32 directory traverse across TRAINSET\<folder>\*.eng/.wag (~20-80ms)
+    LOG_INFO("Performing Hybrid Two-Phase Stock Sync for '%ls'...", basePath.c_str());
 
     std::vector<DiskStockEntry> diskEntries;
     diskEntries.reserve(dbMap.empty() ? 10000 : dbMap.size() + 500);
@@ -802,37 +778,54 @@ DWORD WINAPI StockScannerThreadProc(LPVOID lpParam)
     std::unordered_set<std::wstring> visitedKeys;
     visitedKeys.reserve(diskEntries.size());
 
-    std::vector<DiskStockEntry> toParseEntries;
-    toParseEntries.reserve(diskEntries.size());
-
     std::vector<StockItem> currentCache;
     currentCache.reserve(diskEntries.size());
 
-    // Instant differential categorization
-    for (auto& entry : diskEntries)
+    // Instant UI pre-fill: match existing SQLite rows immediately, show "---" for new/unparsed items
+    bool hasUnparsedPlaceholders = false;
+    for (const auto& entry : diskEntries)
     {
         visitedKeys.insert(entry.key);
         auto it = dbMap.find(entry.key);
-        if (it != dbMap.end() && it->second.lastWriteTime == entry.diskTime && entry.diskTime != 0)
+        if (!bForceRescan && it != dbMap.end())
         {
-            // 100% UNCHANGED: Instant match from SQLite map (0 file reads, 0 parsing)
             currentCache.push_back(it->second);
         }
         else
         {
-            // NEW OR MODIFIED: Queue for multi-threaded parsing
-            entry.isUpdate = (it != dbMap.end());
-            toParseEntries.push_back(std::move(entry));
+            hasUnparsedPlaceholders = true;
+            size_t dotPos = entry.fileName.find_last_of(L'.');
+            std::wstring dispName = (dotPos != std::wstring::npos) ? entry.fileName.substr(0, dotPos) : entry.fileName;
+            size_t lastSlash = entry.folderPath.find_last_of(L"\\/");
+            std::wstring parentFolder = (lastSlash != std::wstring::npos) ? entry.folderPath.substr(lastSlash + 1) : L"";
+
+            StockItem placeholder;
+            placeholder.szFileName = dispName;
+            placeholder.szCategory = L"---";
+            placeholder.szFolder = parentFolder;
+            placeholder.szExtension = entry.ext;
+            placeholder.szDetails = L"";
+            placeholder.lastWriteTime = 0;
+            placeholder.szStatus = L"---";
+            currentCache.push_back(std::move(placeholder));
         }
     }
 
-    std::vector<StockItem> toInsert;
-    std::vector<StockItem> toUpdate;
-    toInsert.reserve(toParseEntries.size());
-    toUpdate.reserve(toParseEntries.size());
+    // Sort initial snapshot and build O(1) key->index lookup for in-place Phase 2 updates
+    std::sort(currentCache.begin(), currentCache.end(), [](const StockItem& a, const StockItem& b) {
+        return _wcsicmp(a.szFileName.c_str(), b.szFileName.c_str()) < 0;
+    });
 
-    // Initial progressive UI update with existing unchanged items
-    if (!currentCache.empty())
+    std::unordered_map<std::wstring, size_t> cacheIndexByKey;
+    cacheIndexByKey.reserve(currentCache.size());
+    for (size_t i = 0; i < currentCache.size(); ++i)
+    {
+        std::wstring key = currentCache[i].szFolder + L"|" + currentCache[i].szFileName + currentCache[i].szExtension;
+        for (wchar_t& c : key) c = towlower(c);
+        cacheIndexByKey[std::move(key)] = i;
+    }
+
+    // Publish Phase 1 snapshot to UI immediately (<80ms)
     {
         EnterCriticalSection(&g_StockCacheCS);
         g_StockCache = currentCache;
@@ -840,74 +833,123 @@ DWORD WINAPI StockScannerThreadProc(LPVOID lpParam)
         PostMessageW(hWndParent, WM_STOCK_SCAN_PROGRESS, (WPARAM)currentCache.size(), (LPARAM)diskEntries.size());
     }
 
-    // Multi-threaded parallel parsing across all available CPU cores
-    if (!toParseEntries.empty() && !g_bCancelStockScan)
+    // Phase 2: Silent parallel verification directly from .eng/.wag + include(...) files on disk
+    std::vector<StockItem> toInsert;
+    std::vector<StockItem> toUpdate;
+
+    if (!diskEntries.empty() && !g_bCancelStockScan)
     {
+        if (!bForceRescan)
+        {
+            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+        }
+
         unsigned int numThreads = std::thread::hardware_concurrency();
         if (numThreads == 0) numThreads = 4;
         if (numThreads > 16) numThreads = 16;
-        if (numThreads > toParseEntries.size()) numThreads = (unsigned int)toParseEntries.size();
+        if (numThreads > diskEntries.size()) numThreads = (unsigned int)diskEntries.size();
 
         std::atomic<size_t> nextIndex(0);
-        std::atomic<size_t> parsedCount(0);
+        std::atomic<size_t> verifiedCount(0);
         std::mutex resultsMutex;
         uint64_t lastStreamTime = GetTickCount64();
+        bool pendingVisualChanges = hasUnparsedPlaceholders;
 
         auto WorkerFunc = [&]() {
+            if (!bForceRescan)
+            {
+                SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+            }
+
             std::vector<StockItem> localInserts;
             std::vector<StockItem> localUpdates;
-            std::vector<StockItem> localCache;
-            localInserts.reserve(128);
-            localUpdates.reserve(128);
-            localCache.reserve(128);
+            std::vector<std::pair<std::wstring, StockItem>> localParsed;
+            localInserts.reserve(64);
+            localUpdates.reserve(64);
+            localParsed.reserve(64);
 
             while (!g_bCancelStockScan)
             {
                 size_t idx = nextIndex.fetch_add(1);
-                if (idx >= toParseEntries.size()) break;
+                if (idx >= diskEntries.size()) break;
 
-                const auto& entry = toParseEntries[idx];
+                const auto& entry = diskEntries[idx];
                 StockItem item = ParseStockFileToItem(entry.folderPath, entry.fileName, entry.ext, entry.diskTime);
-                if (entry.isUpdate)
-                {
-                    localUpdates.push_back(item);
-                }
-                else
+
+                auto itDb = dbMap.find(entry.key);
+                if (itDb == dbMap.end())
                 {
                     localInserts.push_back(item);
                 }
-                localCache.push_back(std::move(item));
+                else if (item.szCategory != itDb->second.szCategory ||
+                         item.szDetails != itDb->second.szDetails ||
+                         item.lastWriteTime != itDb->second.lastWriteTime)
+                {
+                    localUpdates.push_back(item);
+                }
 
-                size_t done = parsedCount.fetch_add(1) + 1;
+                localParsed.emplace_back(entry.key, std::move(item));
+                size_t done = verifiedCount.fetch_add(1) + 1;
 
-                if (localCache.size() >= 64 || done == toParseEntries.size())
+                if (localParsed.size() >= 64 || done == diskEntries.size())
                 {
                     std::lock_guard<std::mutex> lk(resultsMutex);
-                    toInsert.insert(toInsert.end(), std::make_move_iterator(localInserts.begin()), std::make_move_iterator(localInserts.end()));
-                    toUpdate.insert(toUpdate.end(), std::make_move_iterator(localUpdates.begin()), std::make_move_iterator(localUpdates.end()));
-                    currentCache.insert(currentCache.end(), std::make_move_iterator(localCache.begin()), std::make_move_iterator(localCache.end()));
-                    localInserts.clear();
-                    localUpdates.clear();
-                    localCache.clear();
+                    if (!localInserts.empty())
+                    {
+                        toInsert.insert(toInsert.end(), std::make_move_iterator(localInserts.begin()), std::make_move_iterator(localInserts.end()));
+                        localInserts.clear();
+                        pendingVisualChanges = true;
+                    }
+                    if (!localUpdates.empty())
+                    {
+                        toUpdate.insert(toUpdate.end(), std::make_move_iterator(localUpdates.begin()), std::make_move_iterator(localUpdates.end()));
+                        localUpdates.clear();
+                        pendingVisualChanges = true;
+                    }
+
+                    for (auto& kv : localParsed)
+                    {
+                        auto itIdx = cacheIndexByKey.find(kv.first);
+                        if (itIdx != cacheIndexByKey.end())
+                        {
+                            StockItem& cur = currentCache[itIdx->second];
+                            if (cur.szCategory != kv.second.szCategory ||
+                                cur.szStatus != kv.second.szStatus ||
+                                cur.szDetails != kv.second.szDetails)
+                            {
+                                pendingVisualChanges = true;
+                            }
+                            cur = std::move(kv.second);
+                        }
+                    }
+                    localParsed.clear();
 
                     uint64_t now = GetTickCount64();
-                    if (now - lastStreamTime >= 80)
+                    if ((pendingVisualChanges || bForceRescan) && (now - lastStreamTime >= 100))
                     {
                         lastStreamTime = now;
+                        pendingVisualChanges = false;
                         EnterCriticalSection(&g_StockCacheCS);
                         g_StockCache = currentCache;
                         LeaveCriticalSection(&g_StockCacheCS);
-                        PostMessageW(hWndParent, WM_STOCK_SCAN_PROGRESS, (WPARAM)currentCache.size(), (LPARAM)diskEntries.size());
+                        PostMessageW(hWndParent, WM_STOCK_SCAN_PROGRESS, (WPARAM)done, (LPARAM)diskEntries.size());
                     }
                 }
             }
 
-            if (!localCache.empty())
+            if (!localParsed.empty() || !localInserts.empty() || !localUpdates.empty())
             {
                 std::lock_guard<std::mutex> lk(resultsMutex);
-                toInsert.insert(toInsert.end(), std::make_move_iterator(localInserts.begin()), std::make_move_iterator(localInserts.end()));
-                toUpdate.insert(toUpdate.end(), std::make_move_iterator(localUpdates.begin()), std::make_move_iterator(localUpdates.end()));
-                currentCache.insert(currentCache.end(), std::make_move_iterator(localCache.begin()), std::make_move_iterator(localCache.end()));
+                if (!localInserts.empty())
+                    toInsert.insert(toInsert.end(), std::make_move_iterator(localInserts.begin()), std::make_move_iterator(localInserts.end()));
+                if (!localUpdates.empty())
+                    toUpdate.insert(toUpdate.end(), std::make_move_iterator(localUpdates.begin()), std::make_move_iterator(localUpdates.end()));
+                for (auto& kv : localParsed)
+                {
+                    auto itIdx = cacheIndexByKey.find(kv.first);
+                    if (itIdx != cacheIndexByKey.end())
+                        currentCache[itIdx->second] = std::move(kv.second);
+                }
             }
         };
 
@@ -927,12 +969,12 @@ DWORD WINAPI StockScannerThreadProc(LPVOID lpParam)
     if (!g_bCancelStockScan)
     {
         // Detect deletions (records in DB that no longer exist on physical disk)
-        std::vector<std::pair<std::wstring, std::wstring>> toDelete;
+        std::vector<StockItem> toDelete;
         for (const auto& pair : dbMap)
         {
             if (visitedKeys.find(pair.first) == visitedKeys.end())
             {
-                toDelete.push_back({ pair.second.szFolder, pair.second.szFileName });
+                toDelete.push_back(pair.second);
             }
         }
 
@@ -942,10 +984,7 @@ DWORD WINAPI StockScannerThreadProc(LPVOID lpParam)
             DatabaseManager::SyncStockDiff(toInsert, toUpdate, toDelete);
         }
 
-        // Update signature in AppSettings
-        DatabaseManager::SetSetting(L"TrainsetSignature", std::to_wstring(currentSig));
-
-        // Sort and publish full cache to UI
+        // Publish final verified cache to UI
         EnterCriticalSection(&g_StockCacheCS);
         std::sort(currentCache.begin(), currentCache.end(), [](const StockItem& a, const StockItem& b) {
             return _wcsicmp(a.szFileName.c_str(), b.szFileName.c_str()) < 0;
@@ -954,10 +993,10 @@ DWORD WINAPI StockScannerThreadProc(LPVOID lpParam)
         size_t totalScanned = g_StockCache.size();
         LeaveCriticalSection(&g_StockCacheCS);
 
-        LOG_INFO("Stock Library Differential Sync complete: %zu items active (+%zu new, ~%zu updated, -%zu deleted).",
+        LOG_INFO("Hybrid Stock Sync complete: %zu items active (+%zu new, ~%zu updated, -%zu deleted).",
             totalScanned, toInsert.size(), toUpdate.size(), toDelete.size());
 
-        PostMessageW(hWndParent, WM_STOCK_SCAN_COMPLETE, 0, 0);
+        PostMessageW(hWndParent, WM_STOCK_SCAN_COMPLETE, (WPARAM)((bForceRescan || dbMap.empty()) ? 1 : 0), 0);
     }
 
     return 0;

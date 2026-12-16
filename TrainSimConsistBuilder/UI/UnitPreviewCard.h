@@ -28,3 +28,9 @@ void UnitPreviewCard_SetHudAllowed(HWND hWnd, bool allowed);
 
 // Returns true if a unit is currently loaded and displaying
 bool UnitPreviewCard_HasModel(HWND hWnd);
+
+// Force reload of the currently loaded unit (clears texture caches, preserves camera)
+void UnitPreviewCard_Reload(HWND hWnd);
+
+// Scoped live hot-reload if changedPath belongs to the currently loaded unit
+void UnitPreviewCard_OnAssetChanged(HWND hWnd, const std::wstring& changedPath);

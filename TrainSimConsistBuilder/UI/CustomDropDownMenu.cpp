@@ -891,6 +891,18 @@ namespace
             break;
         }
 
+        case WM_CANCELMODE:
+        {
+            if (pState) pState->isDone = true;
+            return 0;
+        }
+
+        case WM_ACTIVATEAPP:
+        {
+            if (!wParam && pState) pState->isDone = true;
+            break;
+        }
+
         case WM_DESTROY:
         {
             if (pState)
@@ -1039,7 +1051,7 @@ int CustomDropDownMenu::ShowSingleSelect(
     g_pCurrentState = &state;
 
     HWND hWnd = CreateWindowExW(
-        WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+        WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
         L"FluentCustomDropDownMenu", L"",
         WS_POPUP | WS_CLIPCHILDREN | WS_VISIBLE,
         x, y, popupW, popupH,
@@ -1060,6 +1072,24 @@ int CustomDropDownMenu::ShowSingleSelect(
     MSG msg;
     while (!state.isDone && GetMessageW(&msg, NULL, 0, 0))
     {
+        HWND hFg = GetForegroundWindow();
+        if (hFg)
+        {
+            DWORD fgPid = 0;
+            GetWindowThreadProcessId(hFg, &fgPid);
+            if (fgPid != GetCurrentProcessId())
+            {
+                state.selectedId = 0;
+                state.isDone = true;
+                break;
+            }
+        }
+        if (msg.message == WM_ACTIVATEAPP && msg.wParam == FALSE)
+        {
+            state.selectedId = 0;
+            state.isDone = true;
+            break;
+        }
         if (msg.message >= WM_MOUSEFIRST && msg.message <= WM_MOUSELAST)
         {
             POINT ptScreen = msg.pt;
@@ -1215,7 +1245,7 @@ bool CustomDropDownMenu::ShowMultiSelect(
     g_pCurrentState = &state;
 
     HWND hWnd = CreateWindowExW(
-        WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+        WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
         L"FluentCustomDropDownMenu", L"",
         WS_POPUP | WS_CLIPCHILDREN | WS_VISIBLE,
         x, y, popupW, popupH,
@@ -1236,6 +1266,24 @@ bool CustomDropDownMenu::ShowMultiSelect(
     MSG msg;
     while (!state.isDone && GetMessageW(&msg, NULL, 0, 0))
     {
+        HWND hFg = GetForegroundWindow();
+        if (hFg)
+        {
+            DWORD fgPid = 0;
+            GetWindowThreadProcessId(hFg, &fgPid);
+            if (fgPid != GetCurrentProcessId())
+            {
+                state.selectedId = 0;
+                state.isDone = true;
+                break;
+            }
+        }
+        if (msg.message == WM_ACTIVATEAPP && msg.wParam == FALSE)
+        {
+            state.selectedId = 0;
+            state.isDone = true;
+            break;
+        }
         if (msg.message >= WM_MOUSEFIRST && msg.message <= WM_MOUSELAST)
         {
             POINT ptScreen = msg.pt;

@@ -1977,6 +1977,16 @@ static LRESULT CALLBACK ViewportWndProc(HWND hWnd, UINT uMsg, WPARAM wParam, LPA
         break;
     }
 
+    case WM_KEYDOWN:
+    {
+        if (wParam == VK_F5 && pState && pState->hWnd)
+        {
+            VisualConsistView_Reload(pState->hWnd);
+            return 0;
+        }
+        break;
+    }
+
     case WM_LBUTTONDOWN:
     {
         if (!pState) break;
@@ -2575,6 +2585,16 @@ static LRESULT CALLBACK VisualConsistWndProc(HWND hWnd, UINT uMsg, WPARAM wParam
         return 0;
     }
 
+    case WM_KEYDOWN:
+    {
+        if (wParam == VK_F5 && pState && pState->hWnd)
+        {
+            VisualConsistView_Reload(pState->hWnd);
+            return 0;
+        }
+        break;
+    }
+
     case WM_LBUTTONDOWN:
     {
         if (!pState) break;
@@ -2937,6 +2957,73 @@ void VisualConsistView_SetUnits(HWND hWnd, const std::vector<ConsistReader::Unit
 
     InvalidateRect(hWnd, NULL, FALSE);
     if (pState->hViewportWnd) InvalidateRect(pState->hViewportWnd, NULL, FALSE);
+}
+
+void VisualConsistView_Reload(HWND hWnd)
+{
+    if (!hWnd || !IsWindow(hWnd)) return;
+    VisualConsistState* pState = (VisualConsistState*)GetWindowLongPtrW(hWnd, GWLP_USERDATA);
+    if (!pState || pState->units.empty()) return;
+
+    if (pState->pTextureLoader)
+    {
+        pState->pTextureLoader->ClearCache();
+    }
+    TextureLoader::ClearGlobalCPUCache();
+
+    ++pState->loadGeneration;
+    pState->loadedUnitCount = 0;
+    pState->isLoading = true;
+
+    for (auto& unit : pState->units)
+    {
+        unit.stockFilePath = ResolveStockPath(pState->basePath, unit.info.parentDir, unit.info.uid, unit.isEngine);
+        unit.isMissingStock = unit.stockFilePath.empty();
+        unit.isCorruptedStock = false;
+        unit.isMissingShape = false;
+        unit.isCorruptedShape = false;
+        unit.isMissing = unit.isMissingStock;
+        unit.isGpuFinalized = false;
+        unit.isCpuLoaded = false;
+        CompositeStockLoader::ClearCompositeStock(unit.compositeStock);
+    }
+
+    // Preserve camera orbit/zoom/scroll/selection and reload in background
+    StartBackgroundLoading(pState, hWnd);
+
+    InvalidateRect(hWnd, NULL, FALSE);
+    if (pState->hViewportWnd) InvalidateRect(pState->hViewportWnd, NULL, FALSE);
+}
+
+void VisualConsistView_OnAssetChanged(HWND hWnd, const std::wstring& changedPath)
+{
+    if (!hWnd || !IsWindow(hWnd) || changedPath.empty()) return;
+    VisualConsistState* pState = (VisualConsistState*)GetWindowLongPtrW(hWnd, GWLP_USERDATA);
+    if (!pState || pState->units.empty()) return;
+
+    std::wstring lowChanged = changedPath;
+    for (wchar_t& c : lowChanged) c = towlower(c);
+
+    bool matchesAnyUnit = false;
+    for (const auto& unit : pState->units)
+    {
+        if (unit.stockFilePath.empty()) continue;
+        size_t slash = unit.stockFilePath.find_last_of(L"\\/");
+        if (slash == std::wstring::npos) continue;
+        std::wstring lowDir = unit.stockFilePath.substr(0, slash);
+        for (wchar_t& c : lowDir) c = towlower(c);
+
+        if (lowChanged.rfind(lowDir + L"\\", 0) == 0 || lowChanged.rfind(lowDir + L"/", 0) == 0)
+        {
+            matchesAnyUnit = true;
+            break;
+        }
+    }
+
+    if (matchesAnyUnit)
+    {
+        VisualConsistView_Reload(hWnd);
+    }
 }
 
 void VisualConsistView_SetSelected(HWND hWnd, int index)

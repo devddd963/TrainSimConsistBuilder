@@ -15,6 +15,8 @@ ActivePane g_ActivePane = PANE_CONSIST;
 #include <string>
 #include <sstream>
 #include <algorithm>
+#include <thread>
+#include <atomic>
 #include <windowsx.h>
 #include <shlwapi.h>
 #include <shobjidl.h>
@@ -141,6 +143,8 @@ static HANDLE g_hSoundScanThread = NULL;
 #include "../UI/StockInfoDlg.h"
 #include "../UI/3D-VisualStudio.h"
 #include "../UI/UnitPreviewCard.h"
+#include "TextureLoader.h"
+#include <mutex>
 #include "../UI/ClassicConsistView.h"
 #include "../UI/SetConsistParametersDlg.h"
 #include "../UI/TrainConfigStudioDlg.h"
@@ -1670,10 +1674,14 @@ static void UpdateLibraryTheme(BOOL bDarkMode)
     }
 }
 
-#define WM_ADD_CONSIST_ITEM (WM_USER + 301)
+#define WM_CONSIST_SNAPSHOT_READY (WM_USER + 301)
+#define WM_CONSIST_HEALTH_BATCH (WM_USER + 310)
 #define WM_CONSIST_SCAN_COMPLETE (WM_USER + 304)
 #define WM_REQUEST_DEBOUNCE_RESCAN (WM_USER + 305)
+#define WM_REQUEST_DEBOUNCE_STOCK_RESCAN (WM_USER + 306)
+#define WM_3D_ASSETS_CHANGED (WM_USER + 312)
 #define TIMER_DEBOUNCE_RESCAN 401
+#define TIMER_DEBOUNCE_3D_RELOAD 404
 
 bool StringContainsIgnoreCase(const std::wstring& str, const std::wstring& search);
 static bool MatchLetterFilter(const std::wstring& str, const std::vector<std::wstring>& activeFilters);
@@ -1684,6 +1692,7 @@ struct ScannedConsist {
     std::wstring szFileName;
     std::wstring szName;
     int nUnits = 0;
+    bool healthChecked = false;
     std::wstring szLastModified;
     FILETIME ftLastWriteTime = { 0 };
     bool isBroken = false;
@@ -1693,7 +1702,30 @@ struct ScannedConsist {
     bool hasCorruptedShape = false;
 };
 
+struct ConsistSnapshotPayload {
+    uint64_t scanGen = 0;
+    std::vector<ScannedConsist> items;
+};
+
+struct ConsistHealthResult {
+    std::wstring szFileName;
+    int nUnits = 0;
+    bool isBroken = false;
+    bool hasMissingStock = false;
+    bool hasCorruptedStock = false;
+    bool hasMissingShape = false;
+    bool hasCorruptedShape = false;
+};
+
+struct ConsistHealthBatchPayload {
+    uint64_t scanGen = 0;
+    std::vector<ConsistHealthResult> results;
+};
+
 static std::vector<ScannedConsist> g_ScannedConsistsCache;
+static std::atomic<uint64_t> g_ConsistScanGeneration{ 0 };
+static size_t g_ConsistCheckedCount = 0;
+static size_t g_ConsistTotalCount = 0;
 
 static int g_PendingConsistScrollY = -1;
 
@@ -1722,17 +1754,25 @@ static void PopulateConsistListFromCache()
         // 2. Column Header Filters
         if (!MatchLetterFilter(item.szName, g_ConsistList.GetActiveFilters(0)))
             continue;
-        if (!MatchUnitsFilter(item.nUnits, g_ConsistList.GetActiveFilters(1)))
+        if (item.healthChecked && !MatchUnitsFilter(item.nUnits, g_ConsistList.GetActiveFilters(1)))
             continue;
 
         auto itSess = g_ConsistSessions.find(item.szFileName);
         std::wstring statusStr;
+        std::wstring unitsStr;
         if (itSess != g_ConsistSessions.end())
         {
             statusStr = EvaluateAndUpdateConsistStatus(item.szFileName, itSess->second.units, !itSess->second.isDirty);
+            unitsStr = std::to_wstring(itSess->second.units.size());
+        }
+        else if (!item.healthChecked)
+        {
+            statusStr = L"---";
+            unitsStr = L"---";
         }
         else
         {
+            unitsStr = std::to_wstring(item.nUnits);
             bool isFixedInSession = (!item.isBroken && g_SessionFixedConsists.count(item.szFileName) > 0);
             if (isFixedInSession)
                 statusStr = L"Fixed";
@@ -1751,7 +1791,7 @@ static void PopulateConsistListFromCache()
         }
 
         const auto& statusFilters = g_ConsistList.GetActiveFilters(2);
-        if (!statusFilters.empty())
+        if (!statusFilters.empty() && item.healthChecked)
         {
             bool match = false;
             for (const auto& f : statusFilters)
@@ -1765,7 +1805,7 @@ static void PopulateConsistListFromCache()
             continue;
 
         // In Sound Studio (Tab 2), broken consists (Missing Stock / Missing Shape) are not listed or processed
-        if (g_ActiveTab == 2 && (statusStr == L"Missing Stock" || statusStr == L"Missing Shape" || statusStr == L"Broken"))
+        if (g_ActiveTab == 2 && item.healthChecked && (statusStr == L"Missing Stock" || statusStr == L"Missing Shape" || statusStr == L"Broken"))
             continue;
 
         std::wstring displayName = item.szName;
@@ -1774,20 +1814,27 @@ static void PopulateConsistListFromCache()
             displayName = L"● " + displayName;
         }
 
-        g_ConsistList.AddItem({ displayName, std::to_wstring(item.nUnits), statusStr, item.szLastModified, item.szFileName });
+        g_ConsistList.AddItem({ displayName, unitsStr, statusStr, item.szLastModified, item.szFileName });
         totalConsists++;
-        if (statusStr == L"Missing Stock" || statusStr == L"Missing Shape" || statusStr == L"Broken")
+        if (item.healthChecked && (statusStr == L"Missing Stock" || statusStr == L"Missing Shape" || statusStr == L"Broken"))
             brokenConsists++;
     }
 
-    wchar_t szHeader[128];
+    wchar_t szHeader[160];
+    bool isChecking = (g_ConsistTotalCount > 0 && g_ConsistCheckedCount < g_ConsistTotalCount);
     if (g_ActiveTab == 2)
     {
-        swprintf_s(szHeader, 128, L"  Consists (Sound Studio) [ Ready: %d ]", totalConsists);
+        if (isChecking)
+            swprintf_s(szHeader, 160, L"  Consists (Sound Studio) [ Checking %zu / %zu... ]", g_ConsistCheckedCount, g_ConsistTotalCount);
+        else
+            swprintf_s(szHeader, 160, L"  Consists (Sound Studio) [ Ready: %d ]", totalConsists);
     }
     else
     {
-        swprintf_s(szHeader, 128, L"  Consists Manager [ Total: %d • Broken: %d ]", totalConsists, brokenConsists);
+        if (isChecking)
+            swprintf_s(szHeader, 160, L"  Consists Manager [ Total: %d • Checking %zu / %zu... ]", totalConsists, g_ConsistCheckedCount, g_ConsistTotalCount);
+        else
+            swprintf_s(szHeader, 160, L"  Consists Manager [ Total: %d • Broken: %d ]", totalConsists, brokenConsists);
     }
     SetWindowTextW(g_hConsistHeader, szHeader);
 
@@ -1804,9 +1851,12 @@ static void PopulateConsistListFromCache()
 // Global Directory Watcher state
 HANDLE g_hWatcherThread = NULL;
 HANDLE g_hDirHandle = INVALID_HANDLE_VALUE;
+HANDLE g_hTrainsetWatcherThread = NULL;
+HANDLE g_hTrainsetDirHandle = INVALID_HANDLE_VALUE;
 volatile BOOL g_bCancelWatcher = FALSE;
 volatile BOOL g_bIgnoreWatcher = FALSE;
 #define TIMER_IGNORE_WATCHER_RESET 402
+#define TIMER_DEBOUNCE_STOCK_RESCAN 403
 
 static std::wstring FormatFileTimeFriendly(const FILETIME& ft)
 {
@@ -1888,7 +1938,7 @@ static std::wstring FormatFileTimeFriendly(const FILETIME& ft)
 struct ScanThreadParams {
     HWND hWndParent = NULL;
     std::wstring szPath;
-    std::wstring szSearch;
+    uint64_t scanGen = 0;
 };
 
 HANDLE g_hScanThread = NULL;
@@ -2153,7 +2203,7 @@ DWORD WINAPI ConsistScannerThreadProc(LPVOID lpParam)
     ScanThreadParams* params = (ScanThreadParams*)lpParam;
     HWND hWndParent = params->hWndParent;
     std::wstring basePath = params->szPath;
-    std::wstring searchFilter = params->szSearch;
+    uint64_t scanGen = params->scanGen;
     delete params;
 
     if (!basePath.empty() && basePath.back() != L'\\')
@@ -2161,14 +2211,75 @@ DWORD WINAPI ConsistScannerThreadProc(LPVOID lpParam)
         basePath += L'\\';
     }
 
-    std::unordered_map<std::wstring, DatabaseManager::ConsistCacheEntry> cachedConsistMap;
-    DatabaseManager::LoadConsistMap(cachedConsistMap);
-
-    // Build fast in-memory unit health lookup from SQLite-backed g_StockCache
     auto toLowerCopy = [](std::wstring s) {
         for (wchar_t& c : s) c = towlower(c);
         return s;
     };
+
+    // Phase 1: Instant directory enumeration (metadata only, zero .con file reads)
+    std::vector<ScannedConsist> snapshotItems;
+    std::wstring consistsDir = basePath + L"TRAINS\\CONSISTS\\";
+    std::wstring searchPath = consistsDir + L"*.con";
+
+    WIN32_FIND_DATAW ffd;
+    HANDLE hFind = FindFirstFileW(searchPath.c_str(), &ffd);
+    if (hFind != INVALID_HANDLE_VALUE)
+    {
+        do
+        {
+            if (g_bCancelScan) break;
+
+            if (!(ffd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY))
+            {
+                ScannedConsist sc;
+                sc.szFileName = ffd.cFileName;
+                sc.szName = ffd.cFileName; // Display filename with .con extension directly
+                sc.nUnits = 0;
+                sc.healthChecked = false;
+                sc.szLastModified = FormatFileTimeFriendly(ffd.ftLastWriteTime);
+                sc.ftLastWriteTime = ffd.ftLastWriteTime;
+                snapshotItems.push_back(std::move(sc));
+            }
+        } while (FindNextFileW(hFind, &ffd) != 0);
+
+        FindClose(hFind);
+    }
+
+    if (g_bCancelScan) return 0;
+
+    // Immediately push snapshot to UI so all .con files appear at once (~10-30ms)
+    {
+        ConsistSnapshotPayload* snapPayload = new ConsistSnapshotPayload();
+        snapPayload->scanGen = scanGen;
+        snapPayload->items = snapshotItems;
+        PostMessageW(hWndParent, WM_CONSIST_SNAPSHOT_READY, (WPARAM)scanGen, (LPARAM)snapPayload);
+    }
+
+    if (snapshotItems.empty() || g_bCancelScan)
+    {
+        PostMessageW(hWndParent, WM_CONSIST_SCAN_COMPLETE, (WPARAM)scanGen, 0);
+        return 0;
+    }
+
+    // Phase 2: Wait briefly if Rolling Stock SQLite load is still finishing so we match in RAM
+    if (g_hStockScanThread != NULL)
+    {
+        for (int waitMs = 0; waitMs < 1500 && !g_bCancelScan; waitMs += 10)
+        {
+            bool stockEmpty = false;
+            EnterCriticalSection(&g_StockCacheCS);
+            stockEmpty = g_StockCache.empty();
+            LeaveCriticalSection(&g_StockCacheCS);
+
+            if (!stockEmpty || WaitForSingleObject(g_hStockScanThread, 0) != WAIT_TIMEOUT)
+                break;
+
+            Sleep(10);
+        }
+    }
+
+    if (g_bCancelScan) return 0;
+
     auto mapStockStatus = [](const std::wstring& st) -> UnitHealthStatus {
         if (st == L"Corrupted Stock") return UnitHealthStatus::CorruptedStock;
         if (st == L"Corrupted Shape") return UnitHealthStatus::CorruptedShape;
@@ -2189,180 +2300,134 @@ DWORD WINAPI ConsistScannerThreadProc(LPVOID lpParam)
         LeaveCriticalSection(&g_StockCacheCS);
     }
 
-    // Per-scan memoization so each unique unit (e.g. WAP7.eng) is resolved once across all consists
-    std::unordered_map<std::wstring, UnitHealthStatus> unitHealthMemo;
+    // Parallel worker pool to read .con files and evaluate health concurrently
+    const size_t totalCount = snapshotItems.size();
+    const unsigned int hwThreads = std::thread::hardware_concurrency();
+    const size_t numWorkers = (std::min)(totalCount, (std::min)((size_t)8, (std::max)((size_t)2, (size_t)(hwThreads ? hwThreads : 4))));
+    std::atomic<size_t> nextIndex{ 0 };
 
-    std::vector<DatabaseManager::ConsistCacheEntry> updatedConsistCache;
-    std::wstring searchPath = basePath + L"TRAINS\\CONSISTS\\*.con";
+    auto workerFunc = [&]() {
+        std::unordered_map<std::wstring, UnitHealthStatus> unitHealthMemo;
+        std::vector<ConsistHealthResult> batch;
+        batch.reserve(25);
 
-    WIN32_FIND_DATAW ffd;
-    HANDLE hFind = FindFirstFileW(searchPath.c_str(), &ffd);
-
-    if (hFind != INVALID_HANDLE_VALUE)
-    {
-        do
+        while (!g_bCancelScan)
         {
-            if (g_bCancelScan) break;
+            size_t idx = nextIndex.fetch_add(1, std::memory_order_relaxed);
+            if (idx >= totalCount) break;
 
-            if (!(ffd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY))
+            const std::wstring& fileName = snapshotItems[idx].szFileName;
+            std::wstring fileFullPath = consistsDir + fileName;
+
+            ConsistHealthResult res;
+            res.szFileName = fileName;
+
+            ConsistReader::ConsistData conData;
+            bool loadedOk = false;
+            try
             {
-                std::wstring fileFullPath = basePath + L"TRAINS\\CONSISTS\\" + ffd.cFileName;
-                uint64_t curWriteTime = ((uint64_t)ffd.ftLastWriteTime.dwHighDateTime << 32) | ffd.ftLastWriteTime.dwLowDateTime;
-                uint64_t curFileSize  = ((uint64_t)ffd.nFileSizeHigh << 32) | ffd.nFileSizeLow;
+                conData = ConsistReader::LoadConsist(fileFullPath);
+                loadedOk = true;
+                res.nUnits = conData.totalUnits;
+            }
+            catch (...)
+            {
+                res.hasMissingStock = true;
+            }
 
-                bool hasMissingStock = false;
-                bool hasCorruptedStock = false;
-                bool hasMissingShape = false;
-                bool hasCorruptedShape = false;
-                int nUnits = 0;
-                std::wstring szConsistName;
-                std::wstring szModifiedStr;
-
-                std::wstring fileKey = toLowerCopy(ffd.cFileName);
-                auto itCached = cachedConsistMap.find(fileKey);
-                bool cacheHit = (itCached != cachedConsistMap.end() &&
-                                 itCached->second.lastWriteTime == curWriteTime &&
-                                 itCached->second.fileSize == curFileSize);
-
-                ConsistReader::ConsistData conData;
-                bool loadedOk = false;
-                try
+            if (loadedOk)
+            {
+                for (const auto& unit : conData.units)
                 {
-                    conData = ConsistReader::LoadConsist(fileFullPath);
-                    loadedOk = true;
-                    szConsistName = conData.trainCfg.name;
-                    nUnits = cacheHit ? itCached->second.unitsCount : conData.totalUnits;
-                }
-                catch (...)
-                {
-                    hasMissingStock = true;
-                    if (cacheHit) nUnits = itCached->second.unitsCount;
-                }
-
-                if (szConsistName.empty())
-                {
-                    std::wstring fName = ffd.cFileName;
-                    size_t lastDot = fName.find_last_of(L'.');
-                    if (lastDot != std::wstring::npos)
+                    UnitHealthStatus h = UnitHealthStatus::MissingStock;
+                    if (!unit.uid.empty() && !unit.parentDir.empty())
                     {
-                        fName = fName.substr(0, lastDot);
-                    }
-                    szConsistName = fName;
-                }
-
-                if (cacheHit && !itCached->second.modifiedStr.empty())
-                {
-                    szModifiedStr = itCached->second.modifiedStr;
-                }
-                else
-                {
-                    szModifiedStr = FormatFileTimeFriendly(ffd.ftLastWriteTime);
-                }
-
-                if (searchFilter.empty())
-                {
-                    DatabaseManager::ConsistCacheEntry ce;
-                    ce.fileName = ffd.cFileName;
-                    ce.unitsCount = nUnits;
-                    ce.lastWriteTime = curWriteTime;
-                    ce.fileSize = curFileSize;
-                    ce.modifiedStr = szModifiedStr;
-                    updatedConsistCache.push_back(std::move(ce));
-                }
-
-                // Check search filter match (against filename or internal name)
-                if (!searchFilter.empty() && 
-                    !StringContainsIgnoreCase(ffd.cFileName, searchFilter) &&
-                    !StringContainsIgnoreCase(szConsistName, searchFilter))
-                {
-                    continue;
-                }
-
-                // Health check: query SQLite-backed g_StockCache + per-scan memoization first, fall back to disk only on cache miss
-                if (loadedOk)
-                {
-                    for (const auto& unit : conData.units)
-                    {
-                        UnitHealthStatus h = UnitHealthStatus::MissingStock;
-                        if (!unit.uid.empty() && !unit.parentDir.empty())
+                        std::wstring ext = unit.isEngine ? L".eng" : L".wag";
+                        std::wstring unitKey = toLowerCopy(unit.parentDir + L"\\" + unit.uid + ext);
+                        auto itMemo = unitHealthMemo.find(unitKey);
+                        if (itMemo != unitHealthMemo.end())
                         {
-                            std::wstring ext = unit.isEngine ? L".eng" : L".wag";
-                            std::wstring unitKey = toLowerCopy(unit.parentDir + L"\\" + unit.uid + ext);
-                            auto itMemo = unitHealthMemo.find(unitKey);
-                            if (itMemo != unitHealthMemo.end())
+                            h = itMemo->second;
+                        }
+                        else
+                        {
+                            auto itStock = stockStatusMap.find(unitKey);
+                            if (itStock == stockStatusMap.end())
                             {
-                                h = itMemo->second;
+                                std::wstring altExt = unit.isEngine ? L".wag" : L".eng";
+                                std::wstring altKey = toLowerCopy(unit.parentDir + L"\\" + unit.uid + altExt);
+                                itStock = stockStatusMap.find(altKey);
+                            }
+
+                            if (itStock != stockStatusMap.end())
+                            {
+                                h = itStock->second;
                             }
                             else
                             {
-                                auto itStock = stockStatusMap.find(unitKey);
-                                if (itStock == stockStatusMap.end())
-                                {
-                                    std::wstring altExt = unit.isEngine ? L".wag" : L".eng";
-                                    std::wstring altKey = toLowerCopy(unit.parentDir + L"\\" + unit.uid + altExt);
-                                    itStock = stockStatusMap.find(altKey);
-                                }
-
-                                if (itStock != stockStatusMap.end())
-                                {
-                                    h = itStock->second;
-                                }
-                                else
-                                {
-                                    h = GetUnitHealthOnDisk(unit, basePath);
-                                }
-                                unitHealthMemo[unitKey] = h;
+                                h = GetUnitHealthOnDisk(unit, basePath);
                             }
-                        }
-
-                        if (h == UnitHealthStatus::MissingStock)
-                        {
-                            hasMissingStock = true;
-                            break;
-                        }
-                        else if (h == UnitHealthStatus::CorruptedStock)
-                        {
-                            hasCorruptedStock = true;
-                        }
-                        else if (h == UnitHealthStatus::CorruptedShape)
-                        {
-                            hasCorruptedShape = true;
-                        }
-                        else if (h == UnitHealthStatus::MissingShape)
-                        {
-                            hasMissingShape = true;
+                            unitHealthMemo[unitKey] = h;
                         }
                     }
-                }
-                bool isBroken = (hasMissingStock || hasCorruptedStock || hasMissingShape || hasCorruptedShape);
 
-                ScannedConsist* pConsist = new ScannedConsist();
-                pConsist->szFileName = ffd.cFileName;
-                pConsist->szName = szConsistName;
-                pConsist->nUnits = nUnits;
-                pConsist->szLastModified = szModifiedStr;
-                pConsist->ftLastWriteTime = ffd.ftLastWriteTime;
-                pConsist->isBroken = isBroken;
-                pConsist->hasMissingStock = hasMissingStock;
-                pConsist->hasCorruptedStock = hasCorruptedStock;
-                pConsist->hasMissingShape = hasMissingShape;
-                pConsist->hasCorruptedShape = hasCorruptedShape;
-                if (isBroken)
-                {
-                    g_InitiallyBrokenConsists.insert(ffd.cFileName);
+                    if (h == UnitHealthStatus::MissingStock)
+                    {
+                        res.hasMissingStock = true;
+                        break;
+                    }
+                    else if (h == UnitHealthStatus::CorruptedStock)
+                    {
+                        res.hasCorruptedStock = true;
+                    }
+                    else if (h == UnitHealthStatus::CorruptedShape)
+                    {
+                        res.hasCorruptedShape = true;
+                    }
+                    else if (h == UnitHealthStatus::MissingShape)
+                    {
+                        res.hasMissingShape = true;
+                    }
                 }
-
-                PostMessageW(hWndParent, WM_ADD_CONSIST_ITEM, 0, (LPARAM)pConsist);
             }
-        } while (FindNextFileW(hFind, &ffd) != 0);
 
-        FindClose(hFind);
+            res.isBroken = (res.hasMissingStock || res.hasCorruptedStock || res.hasMissingShape || res.hasCorruptedShape);
+            batch.push_back(std::move(res));
+
+            if (batch.size() >= 25 && !g_bCancelScan)
+            {
+                ConsistHealthBatchPayload* pBatch = new ConsistHealthBatchPayload();
+                pBatch->scanGen = scanGen;
+                pBatch->results = std::move(batch);
+                batch.clear();
+                batch.reserve(25);
+                PostMessageW(hWndParent, WM_CONSIST_HEALTH_BATCH, (WPARAM)scanGen, (LPARAM)pBatch);
+            }
+        }
+
+        if (!batch.empty() && !g_bCancelScan)
+        {
+            ConsistHealthBatchPayload* pBatch = new ConsistHealthBatchPayload();
+            pBatch->scanGen = scanGen;
+            pBatch->results = std::move(batch);
+            PostMessageW(hWndParent, WM_CONSIST_HEALTH_BATCH, (WPARAM)scanGen, (LPARAM)pBatch);
+        }
+    };
+
+    std::vector<std::thread> workers;
+    workers.reserve(numWorkers);
+    for (size_t w = 0; w < numWorkers; ++w)
+    {
+        workers.emplace_back(workerFunc);
+    }
+    for (auto& t : workers)
+    {
+        t.join();
     }
 
-    PostMessageW(hWndParent, WM_CONSIST_SCAN_COMPLETE, 0, 0);
-    if (!g_bCancelScan && searchFilter.empty())
+    if (!g_bCancelScan)
     {
-        DatabaseManager::SaveConsistCache(updatedConsistCache);
+        PostMessageW(hWndParent, WM_CONSIST_SCAN_COMPLETE, (WPARAM)scanGen, 0);
     }
     return 0;
 }
@@ -2500,16 +2565,18 @@ static void TriggerConsistsRescan(HWND hWnd)
 {
     if (g_szBasePath.empty()) return;
 
-    // Clear existing list and cache (preserving scroll position across rescan)
-    g_ScannedConsistsCache.clear();
+    // Preserve scroll position across rescan (don't clear list until snapshot arrives to avoid blank flash)
     if (g_hConsistList)
     {
         int curY = g_ConsistList.GetScrollY();
         if (curY > 0) g_PendingConsistScrollY = curY;
-        g_ConsistList.Clear();
     }
 
     // Cancel existing scan
+    uint64_t scanGen = ++g_ConsistScanGeneration;
+    g_ConsistCheckedCount = 0;
+    g_ConsistTotalCount = 0;
+
     g_bCancelScan = TRUE;
     if (g_hScanThread != NULL)
     {
@@ -2522,7 +2589,7 @@ static void TriggerConsistsRescan(HWND hWnd)
     ScanThreadParams* params = new ScanThreadParams();
     params->hWndParent = hWnd;
     params->szPath = g_szBasePath;
-    params->szSearch = g_szConsistSearchQuery;
+    params->scanGen = scanGen;
 
     g_hScanThread = CreateThread(NULL, 0, ConsistScannerThreadProc, params, 0, NULL);
 }
@@ -2628,6 +2695,128 @@ DWORD WINAPI ConsistWatcherThreadProc(LPVOID lpParam)
 
         CloseHandle(g_hDirHandle);
         g_hDirHandle = INVALID_HANDLE_VALUE;
+    }
+
+    return 0;
+}
+
+DWORD WINAPI TrainsetWatcherThreadProc(LPVOID lpParam)
+{
+    HWND hWndParent = (HWND)lpParam;
+
+    while (!g_bCancelWatcher)
+    {
+        if (g_szBasePath.empty())
+        {
+            Sleep(100);
+            continue;
+        }
+
+        std::wstring watchDir = g_szBasePath;
+        if (watchDir.back() != L'\\')
+            watchDir += L'\\';
+        watchDir += L"TRAINS\\TRAINSET";
+
+        g_hTrainsetDirHandle = CreateFileW(
+            watchDir.c_str(),
+            FILE_LIST_DIRECTORY,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            NULL,
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS,
+            NULL
+        );
+
+        if (g_hTrainsetDirHandle == INVALID_HANDLE_VALUE)
+        {
+            Sleep(1000);
+            continue;
+        }
+
+        BYTE buffer[8192];
+        DWORD bytesReturned = 0;
+
+        while (!g_bCancelWatcher)
+        {
+            BOOL success = ReadDirectoryChangesW(
+                g_hTrainsetDirHandle,
+                buffer,
+                sizeof(buffer),
+                TRUE, // Watch TRAINSET\<folder>\*
+                FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME | FILE_NOTIFY_CHANGE_LAST_WRITE,
+                &bytesReturned,
+                NULL,
+                NULL
+            );
+
+            if (!success || g_bCancelWatcher)
+                break;
+
+            bool relevantStockChange = false;
+            std::vector<std::wstring> changed3DPaths;
+            if (bytesReturned == 0)
+            {
+                // Buffer overflow -> rescan safely
+                relevantStockChange = true;
+            }
+            else
+            {
+                DWORD offset = 0;
+                while (true)
+                {
+                    FILE_NOTIFY_INFORMATION* fni = (FILE_NOTIFY_INFORMATION*)(buffer + offset);
+                    std::wstring relName(fni->FileName, fni->FileNameLength / sizeof(WCHAR));
+
+                    size_t slashPos = relName.find_last_of(L"\\/");
+                    std::wstring baseName = (slashPos != std::wstring::npos) ? relName.substr(slashPos + 1) : relName;
+                    size_t dotPos = baseName.find_last_of(L'.');
+                    if (dotPos == std::wstring::npos)
+                    {
+                        // Folder added, removed, or renamed in TRAINSET
+                        if (fni->Action == FILE_ACTION_ADDED || fni->Action == FILE_ACTION_REMOVED ||
+                            fni->Action == FILE_ACTION_RENAMED_OLD_NAME || fni->Action == FILE_ACTION_RENAMED_NEW_NAME)
+                        {
+                            relevantStockChange = true;
+                        }
+                    }
+                    else
+                    {
+                        std::wstring ext = baseName.substr(dotPos);
+                        for (wchar_t& c : ext) c = towlower(c);
+                        if (ext == L".eng" || ext == L".wag" || ext == L".inc")
+                        {
+                            relevantStockChange = true;
+                            changed3DPaths.push_back(watchDir + L"\\" + relName);
+                        }
+                        else if (ext == L".ace" || ext == L".dds" || ext == L".s")
+                        {
+                            std::wstring fullAsset = watchDir + L"\\" + relName;
+                            if (ext == L".ace" || ext == L".dds")
+                            {
+                                TextureLoader::EvictFromGlobalCPUCache(fullAsset);
+                            }
+                            changed3DPaths.push_back(std::move(fullAsset));
+                        }
+                    }
+
+                    if (fni->NextEntryOffset == 0) break;
+                    offset += fni->NextEntryOffset;
+                }
+            }
+
+            if (relevantStockChange)
+            {
+                PostMessageW(hWndParent, WM_REQUEST_DEBOUNCE_STOCK_RESCAN, 0, 0);
+            }
+            if (!changed3DPaths.empty())
+            {
+                auto* pVec = new std::vector<std::wstring>(std::move(changed3DPaths));
+                PostMessageW(hWndParent, WM_3D_ASSETS_CHANGED, 0, (LPARAM)pVec);
+            }
+        }
+
+        CloseHandle(g_hTrainsetDirHandle);
+        g_hTrainsetDirHandle = INVALID_HANDLE_VALUE;
     }
 
     return 0;
@@ -3993,7 +4182,8 @@ void PopulateAssetGridPane(int paneIdx, CustomTreeNode* hSelected)
             const std::wstring& qSingle = !g_szPaneSearchQuery[0].empty() ? g_szPaneSearchQuery[0] : g_szStockSearchQuery;
             if (!qSingle.empty())
             {
-                if (!StringContainsIgnoreCase(item.szFileName, qSingle) &&
+                std::wstring fullName = item.szFileName + item.szExtension;
+                if (!StringContainsIgnoreCase(fullName, qSingle) &&
                     !StringContainsIgnoreCase(item.szFolder, qSingle))
                 {
                     continue;
@@ -4011,7 +4201,8 @@ void PopulateAssetGridPane(int paneIdx, CustomTreeNode* hSelected)
             // Filter by pane's dedicated search box query
             if (!g_szPaneSearchQuery[paneIdx].empty())
             {
-                if (!StringContainsIgnoreCase(item.szFileName, g_szPaneSearchQuery[paneIdx]) &&
+                std::wstring fullName = item.szFileName + item.szExtension;
+                if (!StringContainsIgnoreCase(fullName, g_szPaneSearchQuery[paneIdx]) &&
                     !StringContainsIgnoreCase(item.szFolder, g_szPaneSearchQuery[paneIdx]))
                 {
                     continue;
@@ -4245,11 +4436,11 @@ void ShowFilterPopup(HWND hWndList, int colIndex)
                 CustomTreeNode* hSelected = g_CategoryTreeView.GetSelectedNode();
                 if (hSelected == g_pNodeEnginesAll || hSelected == g_pNodeEngines)
                 {
-                    allOptions = { L"Control", L"Diesel", L"Electric", L"Steam" };
+                    allOptions = { L"Control", L"Diesel", L"Electric", L"Steam", L"Uncategorized" };
                 }
                 else if (hSelected == g_pNodeWagonsAll || hSelected == g_pNodeWagons)
                 {
-                    allOptions = { L"Freight", L"Passenger", L"Tender" };
+                    allOptions = { L"Freight", L"Passenger", L"Tender", L"Uncategorized" };
                 }
                 else if (hSelected == g_pNodeDiesel) allOptions = { L"Diesel" };
                 else if (hSelected == g_pNodeElectric) allOptions = { L"Electric" };
@@ -4260,12 +4451,12 @@ void ShowFilterPopup(HWND hWndList, int colIndex)
                 else if (hSelected == g_pNodeTender) allOptions = { L"Tender" };
                 else
                 {
-                    allOptions = { L"Control", L"Diesel", L"Electric", L"Steam", L"Freight", L"Passenger", L"Tender" };
+                    allOptions = { L"Control", L"Diesel", L"Electric", L"Steam", L"Freight", L"Passenger", L"Tender", L"Uncategorized" };
                 }
             }
             else
             {
-                allOptions = { L"Control", L"Diesel", L"Electric", L"Steam", L"Freight", L"Passenger", L"Tender" };
+                allOptions = { L"Control", L"Diesel", L"Electric", L"Steam", L"Freight", L"Passenger", L"Tender", L"Uncategorized" };
             }
         }
         else if (colIndex == 2) allOptions = { L"0-9", L"A-H", L"I-P", L"Q-Z", L"Other" };
@@ -8960,9 +9151,10 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
             SendMessage(hWnd, WM_NAVTOOLBAR_NAVIGATE, 0, 0);
         }
 
-        // Spawn Consists Directory Watcher Thread
+        // Spawn Consists and Trainset Directory Watcher Threads
         g_bCancelWatcher = FALSE;
         g_hWatcherThread = CreateThread(NULL, 0, ConsistWatcherThreadProc, hWnd, 0, NULL);
+        g_hTrainsetWatcherThread = CreateThread(NULL, 0, TrainsetWatcherThreadProc, hWnd, 0, NULL);
     }
     break;
 
@@ -8973,12 +9165,63 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
         return 0;
     }
 
+    case WM_REQUEST_DEBOUNCE_STOCK_RESCAN:
+    {
+        KillTimer(hWnd, TIMER_DEBOUNCE_STOCK_RESCAN);
+        SetTimer(hWnd, TIMER_DEBOUNCE_STOCK_RESCAN, 1000, NULL);
+        return 0;
+    }
+
+    case WM_3D_ASSETS_CHANGED:
+    {
+        std::vector<std::wstring>* pVec = (std::vector<std::wstring>*)lParam;
+        if (pVec)
+        {
+            static std::vector<std::wstring> s_queued3DPaths;
+            // Store on UI thread and debounce 350ms so multi-write saves coalesce
+            for (auto& path : *pVec)
+            {
+                s_queued3DPaths.push_back(std::move(path));
+            }
+            delete pVec;
+            SetPropW(hWnd, L"Pending3DPathsPtr", (HANDLE)&s_queued3DPaths);
+            KillTimer(hWnd, TIMER_DEBOUNCE_3D_RELOAD);
+            SetTimer(hWnd, TIMER_DEBOUNCE_3D_RELOAD, 350, NULL);
+        }
+        return 0;
+    }
+
     case WM_TIMER:
     {
         if (wParam == TIMER_DEBOUNCE_RESCAN)
         {
             KillTimer(hWnd, TIMER_DEBOUNCE_RESCAN);
             TriggerConsistsRescan(hWnd);
+        }
+        else if (wParam == TIMER_DEBOUNCE_STOCK_RESCAN)
+        {
+            KillTimer(hWnd, TIMER_DEBOUNCE_STOCK_RESCAN);
+            if (!g_szBasePath.empty())
+            {
+                CancelStockScan(g_hStockScanThread);
+                g_hStockScanThread = StartStockScan(hWnd, g_szBasePath, false);
+            }
+        }
+        else if (wParam == TIMER_DEBOUNCE_3D_RELOAD)
+        {
+            KillTimer(hWnd, TIMER_DEBOUNCE_3D_RELOAD);
+            auto* pQueued = (std::vector<std::wstring>*)GetPropW(hWnd, L"Pending3DPathsPtr");
+            if (pQueued && !pQueued->empty())
+            {
+                std::vector<std::wstring> paths = std::move(*pQueued);
+                pQueued->clear();
+                for (const auto& p : paths)
+                {
+                    if (g_hUnitPreviewCard)  UnitPreviewCard_OnAssetChanged(g_hUnitPreviewCard, p);
+                    if (g_hVisualConsistView) VisualConsistView_OnAssetChanged(g_hVisualConsistView, p);
+                    VisualStudio_OnAssetChanged(p);
+                }
+            }
         }
         else if (wParam == TIMER_IGNORE_WATCHER_RESET)
         {
@@ -9753,80 +9996,134 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
 
         CancelStockScan(g_hStockScanThread);
 
-        TriggerConsistsRescan(hWnd);
-
         g_hStockScanThread = StartStockScan(hWnd, szPath);
+
+        TriggerConsistsRescan(hWnd);
     }
     break;
 
-    case WM_ADD_CONSIST_ITEM:
+    case WM_CONSIST_SNAPSHOT_READY:
     {
-        ScannedConsist* pConsist = (ScannedConsist*)lParam;
-        if (pConsist)
+        ConsistSnapshotPayload* pSnap = (ConsistSnapshotPayload*)lParam;
+        if (pSnap)
         {
-            g_ScannedConsistsCache.push_back(*pConsist);
-
-            if (g_hConsistList && g_ActiveTab == 0)
+            if (pSnap->scanGen == g_ConsistScanGeneration.load())
             {
-                auto itSess = g_ConsistSessions.find(pConsist->szFileName);
-                std::wstring statusStr;
-                if (itSess != g_ConsistSessions.end())
+                g_ScannedConsistsCache = std::move(pSnap->items);
+                g_ConsistTotalCount = g_ScannedConsistsCache.size();
+                g_ConsistCheckedCount = 0;
+                if (g_ActiveTab == 0 || g_ActiveTab == 2)
                 {
-                    statusStr = EvaluateAndUpdateConsistStatus(pConsist->szFileName, itSess->second.units, !itSess->second.isDirty);
-                }
-                else
-                {
-                    bool isFixedInSession = (!pConsist->isBroken && g_SessionFixedConsists.count(pConsist->szFileName) > 0);
-                    if (isFixedInSession) statusStr = L"Fixed";
-                    else if (pConsist->hasMissingStock) statusStr = L"Missing Stock";
-                    else if (pConsist->hasCorruptedStock) statusStr = L"Corrupted Stock";
-                    else if (pConsist->hasCorruptedShape) statusStr = L"Corrupted Shape";
-                    else if (pConsist->hasMissingShape) statusStr = L"Missing Shape";
-                    else if (pConsist->isBroken) statusStr = L"Missing Stock";
-                    else statusStr = L"Healthy";
-                }
-
-                bool match = true;
-                if (!g_szConsistSearchQuery.empty() &&
-                    !StringContainsIgnoreCase(pConsist->szFileName, g_szConsistSearchQuery) &&
-                    !StringContainsIgnoreCase(pConsist->szName, g_szConsistSearchQuery))
-                {
-                    match = false;
-                }
-                if (match && !MatchLetterFilter(pConsist->szName, g_ConsistList.GetActiveFilters(0)))
-                    match = false;
-                if (match && !MatchUnitsFilter(pConsist->nUnits, g_ConsistList.GetActiveFilters(1)))
-                    match = false;
-                if (match)
-                {
-                    const auto& statusFilters = g_ConsistList.GetActiveFilters(2);
-                    if (!statusFilters.empty())
-                    {
-                        if (std::find(statusFilters.begin(), statusFilters.end(), statusStr) == statusFilters.end())
-                            match = false;
-                    }
-                }
-                if (match && !MatchModifiedFilter(pConsist->ftLastWriteTime, g_ConsistList.GetActiveFilters(3)))
-                    match = false;
-
-                if (match)
-                {
-                    std::wstring displayName = pConsist->szName;
-                    if (itSess != g_ConsistSessions.end() && itSess->second.isDirty)
-                    {
-                        displayName = L"● " + displayName;
-                    }
-                    g_ConsistList.AddItem({ displayName, std::to_wstring(pConsist->nUnits), statusStr, pConsist->szLastModified, pConsist->szFileName });
+                    PopulateConsistListFromCache();
                 }
             }
-            delete pConsist;
+            delete pSnap;
+        }
+        return 0;
+    }
+
+    case WM_CONSIST_HEALTH_BATCH:
+    {
+        ConsistHealthBatchPayload* pBatch = (ConsistHealthBatchPayload*)lParam;
+        if (pBatch)
+        {
+            if (pBatch->scanGen == g_ConsistScanGeneration.load())
+            {
+                // Build O(1) lookup maps for cache and visible list rows
+                std::unordered_map<std::wstring, size_t> cacheLookup;
+                cacheLookup.reserve(g_ScannedConsistsCache.size());
+                for (size_t i = 0; i < g_ScannedConsistsCache.size(); ++i)
+                {
+                    std::wstring key = g_ScannedConsistsCache[i].szFileName;
+                    for (wchar_t& c : key) c = towlower(c);
+                    cacheLookup[std::move(key)] = i;
+                }
+
+                std::unordered_map<std::wstring, int> rowLookup;
+                if (g_hConsistList && (g_ActiveTab == 0 || g_ActiveTab == 2))
+                {
+                    int rowCount = g_ConsistList.GetItemCount();
+                    rowLookup.reserve(rowCount);
+                    for (int r = 0; r < rowCount; ++r)
+                    {
+                        std::wstring fName = g_ConsistList.GetCellText(r, 4);
+                        for (wchar_t& c : fName) c = towlower(c);
+                        rowLookup[std::move(fName)] = r;
+                    }
+                }
+
+                for (const auto& res : pBatch->results)
+                {
+                    std::wstring key = res.szFileName;
+                    for (wchar_t& c : key) c = towlower(c);
+
+                    auto itCache = cacheLookup.find(key);
+                    if (itCache != cacheLookup.end())
+                    {
+                        ScannedConsist& sc = g_ScannedConsistsCache[itCache->second];
+                        sc.healthChecked = true;
+                        sc.nUnits = res.nUnits;
+                        sc.isBroken = res.isBroken;
+                        sc.hasMissingStock = res.hasMissingStock;
+                        sc.hasCorruptedStock = res.hasCorruptedStock;
+                        sc.hasMissingShape = res.hasMissingShape;
+                        sc.hasCorruptedShape = res.hasCorruptedShape;
+                    }
+
+                    if (res.isBroken)
+                    {
+                        g_InitiallyBrokenConsists.insert(res.szFileName);
+                    }
+
+                    auto itRow = rowLookup.find(key);
+                    if (itRow != rowLookup.end())
+                    {
+                        int r = itRow->second;
+                        auto itSess = g_ConsistSessions.find(res.szFileName);
+                        if (itSess == g_ConsistSessions.end())
+                        {
+                            std::wstring statusStr;
+                            bool isFixedInSession = (!res.isBroken && g_SessionFixedConsists.count(res.szFileName) > 0);
+                            if (isFixedInSession) statusStr = L"Fixed";
+                            else if (res.hasMissingStock) statusStr = L"Missing Stock";
+                            else if (res.hasCorruptedStock) statusStr = L"Corrupted Stock";
+                            else if (res.hasCorruptedShape) statusStr = L"Corrupted Shape";
+                            else if (res.hasMissingShape) statusStr = L"Missing Shape";
+                            else if (res.isBroken) statusStr = L"Missing Stock";
+                            else statusStr = L"Healthy";
+
+                            g_ConsistList.SetCellText(r, 1, std::to_wstring(res.nUnits));
+                            g_ConsistList.SetCellText(r, 2, statusStr);
+                        }
+                    }
+                }
+
+                g_ConsistCheckedCount = (std::min)(g_ConsistTotalCount, g_ConsistCheckedCount + pBatch->results.size());
+                if (g_hConsistHeader && (g_ActiveTab == 0 || g_ActiveTab == 2))
+                {
+                    wchar_t szHeader[160];
+                    if (g_ActiveTab == 2)
+                        swprintf_s(szHeader, 160, L"  Consists (Sound Studio) [ Checking %zu / %zu... ]", g_ConsistCheckedCount, g_ConsistTotalCount);
+                    else
+                        swprintf_s(szHeader, 160, L"  Consists Manager [ Total: %d • Checking %zu / %zu... ]", g_ConsistList.GetItemCount(), g_ConsistCheckedCount, g_ConsistTotalCount);
+                    SetWindowTextW(g_hConsistHeader, szHeader);
+                }
+            }
+            delete pBatch;
         }
         return 0;
     }
 
     case WM_CONSIST_SCAN_COMPLETE:
     {
-        PopulateConsistListFromCache();
+        if ((uint64_t)wParam == g_ConsistScanGeneration.load() || wParam == 0)
+        {
+            g_ConsistCheckedCount = g_ConsistTotalCount;
+            if (g_ActiveTab == 0 || g_ActiveTab == 2)
+            {
+                PopulateConsistListFromCache();
+            }
+        }
         return 0;
     }
 
@@ -9845,7 +10142,10 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
 
         if (g_hCategoryTree)
         {
-            g_AssetList.SetSortState(0, true);
+            if (wParam != 0 || g_AssetList.GetSortColumn() < 0)
+            {
+                g_AssetList.SetSortState(0, true);
+            }
             CustomTreeNode* hSelected = g_CategoryTreeView.GetSelectedNode();
             PopulateAssetGrid(hSelected);
         }
@@ -9854,10 +10154,13 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
         swprintf_s(szStockHeader, 128, L"  Stock Library [ Total: %d \x00B7 Engines: %d \x00B7 Wagons: %d ]", totalItems, engineCount, wagonCount);
         SetWindowTextW(g_hStockHeader, szStockHeader);
 
-        wchar_t szMsg[256];
-        swprintf_s(szMsg, 256, L"Stock Library scan complete!\n\nFound %d total rolling stock items (%d Engines, %d Wagons).",
-            totalItems, engineCount, wagonCount);
-        ShowModernMessageBox(hWnd, szMsg, L"Scan Completed", MB_OK | MB_ICONINFORMATION);
+        if (wParam != 0)
+        {
+            wchar_t szMsg[256];
+            swprintf_s(szMsg, 256, L"Stock Library scan complete!\n\nFound %d total rolling stock items (%d Engines, %d Wagons).",
+                totalItems, engineCount, wagonCount);
+            ShowModernMessageBox(hWnd, szMsg, L"Scan Completed", MB_OK | MB_ICONINFORMATION);
+        }
 
         return 0;
     }
@@ -13177,17 +13480,27 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
         DeleteCriticalSection(&g_StockCacheCS);
         CleanupSoundScanner();
 
-        // Cancel Consists Directory Watcher Thread
+        // Cancel Consists and Trainset Directory Watcher Threads
         g_bCancelWatcher = TRUE;
         if (g_hDirHandle != INVALID_HANDLE_VALUE)
         {
             CancelIoEx(g_hDirHandle, NULL);
+        }
+        if (g_hTrainsetDirHandle != INVALID_HANDLE_VALUE)
+        {
+            CancelIoEx(g_hTrainsetDirHandle, NULL);
         }
         if (g_hWatcherThread != NULL)
         {
             WaitForSingleObject(g_hWatcherThread, 200);
             CloseHandle(g_hWatcherThread);
             g_hWatcherThread = NULL;
+        }
+        if (g_hTrainsetWatcherThread != NULL)
+        {
+            WaitForSingleObject(g_hTrainsetWatcherThread, 200);
+            CloseHandle(g_hTrainsetWatcherThread);
+            g_hTrainsetWatcherThread = NULL;
         }
 
         LOG_INFO("Train Sim Consist Builder session terminated gracefully.");
@@ -13475,7 +13788,7 @@ std::wstring AssetListGetCellText(int itemIndex, int subItemIndex, void* pParam)
         if (globalIdx < g_StockCache.size())
         {
             const StockItem& item = g_StockCache[globalIdx];
-            if (subItemIndex == 0) text = item.szFileName;
+            if (subItemIndex == 0) text = item.szFileName + item.szExtension;
             else if (subItemIndex == 1) text = item.szCategory;
             else if (subItemIndex == 2) text = item.szFolder;
             else if (subItemIndex == 3) text = item.szStatus.empty() ? L"Healthy" : item.szStatus;

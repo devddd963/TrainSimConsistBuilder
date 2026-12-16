@@ -16,3 +16,5 @@ bool VisualConsistView_IsFloating(HWND hWnd);
 bool VisualConsistView_IsCollapsed(HWND hWnd);
 int  VisualConsistView_GetDesiredHeight(HWND hWnd);
 void VisualConsistView_SetFloating(HWND hWnd, bool bFloating);
+void VisualConsistView_Reload(HWND hWnd);
+void VisualConsistView_OnAssetChanged(HWND hWnd, const std::wstring& changedPath);

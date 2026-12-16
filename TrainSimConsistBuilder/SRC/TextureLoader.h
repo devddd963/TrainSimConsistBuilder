@@ -46,6 +46,7 @@ public:
 
     // Clear texture cache and release GPU resources
     void ClearCache();
+    static void EvictFromGlobalCPUCache(const std::wstring& fullPath);
 
     // Returns a fallback 1x1 default texture (neutral gray)
     ID3D11ShaderResourceView* GetDefaultTexture();

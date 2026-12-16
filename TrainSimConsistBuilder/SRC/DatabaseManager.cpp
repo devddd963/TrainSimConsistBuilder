@@ -113,12 +113,49 @@ namespace DatabaseManager
             "    category TEXT NOT NULL,"
             "    details TEXT NOT NULL,"
             "    lastWriteTime INTEGER DEFAULT 0,"
-            "    UNIQUE(folder, fileName)"
+            "    UNIQUE(folder, fileName, extension)"
             ");"
             "CREATE INDEX IF NOT EXISTS idx_stock_cat ON RollingStock(category);"
             "CREATE INDEX IF NOT EXISTS idx_stock_folder ON RollingStock(folder);";
         sqlite3_exec(g_db, sqlStock, NULL, NULL, &err);
         sqlite3_exec(g_db, "ALTER TABLE RollingStock ADD COLUMN lastWriteTime INTEGER DEFAULT 0;", NULL, NULL, NULL);
+
+        // Migrate legacy RollingStock table if UNIQUE(folder, fileName) lacked extension
+        {
+            sqlite3_stmt* stmtSchema = nullptr;
+            if (sqlite3_prepare_v2(g_db, "SELECT sql FROM sqlite_master WHERE type='table' AND name='RollingStock';", -1, &stmtSchema, NULL) == SQLITE_OK)
+            {
+                if (sqlite3_step(stmtSchema) == SQLITE_ROW)
+                {
+                    const char* tblSql = (const char*)sqlite3_column_text(stmtSchema, 0);
+                    if (tblSql && strstr(tblSql, "UNIQUE(folder, fileName)") != nullptr)
+                    {
+                        sqlite3_finalize(stmtSchema);
+                        stmtSchema = nullptr;
+                        sqlite3_exec(g_db,
+                            "BEGIN TRANSACTION;"
+                            "CREATE TABLE RollingStock_new ("
+                            "    id INTEGER PRIMARY KEY AUTOINCREMENT,"
+                            "    folder TEXT NOT NULL,"
+                            "    fileName TEXT NOT NULL,"
+                            "    extension TEXT NOT NULL,"
+                            "    category TEXT NOT NULL,"
+                            "    details TEXT NOT NULL,"
+                            "    lastWriteTime INTEGER DEFAULT 0,"
+                            "    UNIQUE(folder, fileName, extension)"
+                            ");"
+                            "INSERT OR IGNORE INTO RollingStock_new (id, folder, fileName, extension, category, details, lastWriteTime) "
+                            "SELECT id, folder, fileName, extension, category, details, lastWriteTime FROM RollingStock;"
+                            "DROP TABLE RollingStock;"
+                            "ALTER TABLE RollingStock_new RENAME TO RollingStock;"
+                            "CREATE INDEX IF NOT EXISTS idx_stock_cat ON RollingStock(category);"
+                            "CREATE INDEX IF NOT EXISTS idx_stock_folder ON RollingStock(folder);"
+                            "COMMIT;", NULL, NULL, &err);
+                    }
+                }
+                if (stmtSchema) sqlite3_finalize(stmtSchema);
+            }
+        }
 
         // 3. PoolPresets table
         const char* sqlPoolPresets =
@@ -172,16 +209,8 @@ namespace DatabaseManager
             "CREATE INDEX IF NOT EXISTS idx_sms_pool_cat ON SmsPoolPresets(category);";
         sqlite3_exec(g_db, sqlSmsPools, NULL, NULL, &err);
 
-        // 8. Consists table (metadata cache for instant cold-start loading; health is always evaluated live)
-        const char* sqlConsists =
-            "CREATE TABLE IF NOT EXISTS Consists ("
-            "    file_name TEXT PRIMARY KEY,"
-            "    units_count INTEGER NOT NULL,"
-            "    last_write_time INTEGER NOT NULL,"
-            "    file_size INTEGER NOT NULL,"
-            "    modified_str TEXT DEFAULT ''"
-            ");";
-        sqlite3_exec(g_db, sqlConsists, NULL, NULL, &err);
+        // Consists are scanned live from disk (drop legacy Consists cache table if present)
+        sqlite3_exec(g_db, "DROP TABLE IF EXISTS Consists;", NULL, NULL, &err);
 
         // Presets now operate purely as physical files in SoundStudio\SMS_Stream_Presets (drop legacy table if present)
         sqlite3_exec(g_db, "DROP TABLE IF EXISTS SmsStreamPresets;", NULL, NULL, &err);
@@ -437,7 +466,7 @@ namespace DatabaseManager
     bool SyncStockDiff(
         const std::vector<StockItem>& toInsert,
         const std::vector<StockItem>& toUpdate,
-        const std::vector<std::pair<std::wstring, std::wstring>>& toDelete
+        const std::vector<StockItem>& toDelete
     )
     {
         if (!g_isInitialized && !Initialize()) return false;
@@ -448,16 +477,18 @@ namespace DatabaseManager
         // 1. Process Deletions
         if (!toDelete.empty())
         {
-            const char* sqlDel = "DELETE FROM RollingStock WHERE folder = ? AND fileName = ?;";
+            const char* sqlDel = "DELETE FROM RollingStock WHERE folder = ? AND fileName = ? AND extension = ?;";
             sqlite3_stmt* stmtDel = nullptr;
             if (sqlite3_prepare_v2(g_db, sqlDel, -1, &stmtDel, NULL) == SQLITE_OK)
             {
                 for (const auto& d : toDelete)
                 {
-                    std::string uFol = WideToUtf8(d.first);
-                    std::string uName = WideToUtf8(d.second);
+                    std::string uFol = WideToUtf8(d.szFolder);
+                    std::string uName = WideToUtf8(d.szFileName);
+                    std::string uExt = WideToUtf8(d.szExtension);
                     sqlite3_bind_text(stmtDel, 1, uFol.c_str(), -1, SQLITE_TRANSIENT);
                     sqlite3_bind_text(stmtDel, 2, uName.c_str(), -1, SQLITE_TRANSIENT);
+                    sqlite3_bind_text(stmtDel, 3, uExt.c_str(), -1, SQLITE_TRANSIENT);
                     sqlite3_step(stmtDel);
                     sqlite3_reset(stmtDel);
                 }
@@ -468,7 +499,7 @@ namespace DatabaseManager
         // 2. Process Updates
         if (!toUpdate.empty())
         {
-            const char* sqlUpd = "UPDATE RollingStock SET category = ?, details = ?, lastWriteTime = ? WHERE folder = ? AND fileName = ?;";
+            const char* sqlUpd = "UPDATE RollingStock SET category = ?, details = ?, lastWriteTime = ? WHERE folder = ? AND fileName = ? AND extension = ?;";
             sqlite3_stmt* stmtUpd = nullptr;
             if (sqlite3_prepare_v2(g_db, sqlUpd, -1, &stmtUpd, NULL) == SQLITE_OK)
             {
@@ -478,12 +509,14 @@ namespace DatabaseManager
                     std::string uDet = WideToUtf8(item.szDetails);
                     std::string uFol = WideToUtf8(item.szFolder);
                     std::string uName = WideToUtf8(item.szFileName);
+                    std::string uExt = WideToUtf8(item.szExtension);
 
                     sqlite3_bind_text(stmtUpd, 1, uCat.c_str(), -1, SQLITE_TRANSIENT);
                     sqlite3_bind_text(stmtUpd, 2, uDet.c_str(), -1, SQLITE_TRANSIENT);
                     sqlite3_bind_int64(stmtUpd, 3, (sqlite3_int64)item.lastWriteTime);
                     sqlite3_bind_text(stmtUpd, 4, uFol.c_str(), -1, SQLITE_TRANSIENT);
                     sqlite3_bind_text(stmtUpd, 5, uName.c_str(), -1, SQLITE_TRANSIENT);
+                    sqlite3_bind_text(stmtUpd, 6, uExt.c_str(), -1, SQLITE_TRANSIENT);
 
                     sqlite3_step(stmtUpd);
                     sqlite3_reset(stmtUpd);
@@ -1709,102 +1742,5 @@ namespace DatabaseManager
         }
 
         return true;
-    }
-
-    bool LoadConsistMap(std::unordered_map<std::wstring, ConsistCacheEntry>& outMap)
-    {
-        std::lock_guard<std::recursive_mutex> lock(g_dbMutex);
-        if (!g_db) return false;
-        outMap.clear();
-
-        const char* sql = "SELECT file_name, units_count, last_write_time, file_size, modified_str FROM Consists;";
-        sqlite3_stmt* stmt = nullptr;
-        if (sqlite3_prepare_v2(g_db, sql, -1, &stmt, nullptr) != SQLITE_OK) return false;
-
-        while (sqlite3_step(stmt) == SQLITE_ROW)
-        {
-            ConsistCacheEntry e;
-            const unsigned char* fn = sqlite3_column_text(stmt, 0);
-            if (fn) e.fileName = Utf8ToWide((const char*)fn);
-            e.unitsCount = sqlite3_column_int(stmt, 1);
-            e.lastWriteTime = (uint64_t)sqlite3_column_int64(stmt, 2);
-            e.fileSize = (uint64_t)sqlite3_column_int64(stmt, 3);
-            const unsigned char* ms = sqlite3_column_text(stmt, 4);
-            if (ms) e.modifiedStr = Utf8ToWide((const char*)ms);
-            if (!e.fileName.empty())
-            {
-                std::wstring key = e.fileName;
-                for (wchar_t& c : key) c = towlower(c);
-                outMap[key] = std::move(e);
-            }
-        }
-        sqlite3_finalize(stmt);
-        return true;
-    }
-
-    void SaveConsistCache(const std::vector<ConsistCacheEntry>& entries)
-    {
-        std::lock_guard<std::recursive_mutex> lock(g_dbMutex);
-        if (!g_db) return;
-
-        sqlite3_exec(g_db, "BEGIN TRANSACTION;", nullptr, nullptr, nullptr);
-        sqlite3_exec(g_db, "DELETE FROM Consists;", nullptr, nullptr, nullptr);
-
-        const char* sql = "INSERT OR REPLACE INTO Consists (file_name, units_count, last_write_time, file_size, modified_str) VALUES (?, ?, ?, ?, ?);";
-        sqlite3_stmt* stmt = nullptr;
-        if (sqlite3_prepare_v2(g_db, sql, -1, &stmt, nullptr) == SQLITE_OK)
-        {
-            for (const auto& e : entries)
-            {
-                std::string fnUtf8 = WideToUtf8(e.fileName);
-                std::string msUtf8 = WideToUtf8(e.modifiedStr);
-                sqlite3_bind_text(stmt, 1, fnUtf8.c_str(), -1, SQLITE_TRANSIENT);
-                sqlite3_bind_int(stmt, 2, e.unitsCount);
-                sqlite3_bind_int64(stmt, 3, (sqlite3_int64)e.lastWriteTime);
-                sqlite3_bind_int64(stmt, 4, (sqlite3_int64)e.fileSize);
-                sqlite3_bind_text(stmt, 5, msUtf8.c_str(), -1, SQLITE_TRANSIENT);
-                sqlite3_step(stmt);
-                sqlite3_reset(stmt);
-            }
-            sqlite3_finalize(stmt);
-        }
-        sqlite3_exec(g_db, "COMMIT;", nullptr, nullptr, nullptr);
-    }
-
-    void UpsertConsistCache(const ConsistCacheEntry& entry)
-    {
-        std::lock_guard<std::recursive_mutex> lock(g_dbMutex);
-        if (!g_db || entry.fileName.empty()) return;
-
-        const char* sql = "INSERT OR REPLACE INTO Consists (file_name, units_count, last_write_time, file_size, modified_str) VALUES (?, ?, ?, ?, ?);";
-        sqlite3_stmt* stmt = nullptr;
-        if (sqlite3_prepare_v2(g_db, sql, -1, &stmt, nullptr) == SQLITE_OK)
-        {
-            std::string fnUtf8 = WideToUtf8(entry.fileName);
-            std::string msUtf8 = WideToUtf8(entry.modifiedStr);
-            sqlite3_bind_text(stmt, 1, fnUtf8.c_str(), -1, SQLITE_TRANSIENT);
-            sqlite3_bind_int(stmt, 2, entry.unitsCount);
-            sqlite3_bind_int64(stmt, 3, (sqlite3_int64)entry.lastWriteTime);
-            sqlite3_bind_int64(stmt, 4, (sqlite3_int64)entry.fileSize);
-            sqlite3_bind_text(stmt, 5, msUtf8.c_str(), -1, SQLITE_TRANSIENT);
-            sqlite3_step(stmt);
-            sqlite3_finalize(stmt);
-        }
-    }
-
-    void DeleteConsistCache(const std::wstring& fileName)
-    {
-        std::lock_guard<std::recursive_mutex> lock(g_dbMutex);
-        if (!g_db || fileName.empty()) return;
-
-        const char* sql = "DELETE FROM Consists WHERE file_name = ? COLLATE NOCASE;";
-        sqlite3_stmt* stmt = nullptr;
-        if (sqlite3_prepare_v2(g_db, sql, -1, &stmt, nullptr) == SQLITE_OK)
-        {
-            std::string fnUtf8 = WideToUtf8(fileName);
-            sqlite3_bind_text(stmt, 1, fnUtf8.c_str(), -1, SQLITE_TRANSIENT);
-            sqlite3_step(stmt);
-            sqlite3_finalize(stmt);
-        }
     }
 }

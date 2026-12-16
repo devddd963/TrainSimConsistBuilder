@@ -8,7 +8,7 @@
 
 struct StockItem {
     std::wstring szFileName;      // File name without extension (e.g. "YellowWDG-4")
-    std::wstring szCategory;      // Diesel, Electric, Steam, Control, Freight, Passenger, Tender
+    std::wstring szCategory;      // Diesel, Electric, Steam, Control, Freight, Passenger, Tender, Uncategorized
     std::wstring szFolder;        // Parent folder name under TRAINSET (e.g. "WDG4")
     std::wstring szExtension;     // ".eng" or ".wag"
     std::wstring szDetails;       // Category specific details
