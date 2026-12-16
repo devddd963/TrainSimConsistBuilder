@@ -1,9 +1,11 @@
 #include "ModernMessageBox.h"
 #include "UITheme.h"
+#include "ProgressBar.h"
 #include <windowsx.h>
 #include <dwmapi.h>
 #include <vector>
 #include <algorithm>
+#include <thread>
 
 #pragma comment(lib, "dwmapi.lib")
 
@@ -850,4 +852,374 @@ int ShowModernMessageBoxExWithCheckbox(HWND hWndParent, LPCWSTR lpText, LPCWSTR 
 int ShowModernMessageBox(HWND hWndParent, LPCWSTR lpText, LPCWSTR lpCaption, UINT uType)
 {
     return ShowModernMessageBoxEx(hWndParent, lpText, lpCaption, {}, uType);
+}
+
+namespace
+{
+    constexpr UINT WM_PROGDLG_STATUS = WM_APP + 510;
+    constexpr UINT WM_PROGDLG_DETAIL = WM_APP + 511;
+    constexpr UINT WM_PROGDLG_DONE   = WM_APP + 512;
+    constexpr int  IDC_PROGDLG_BAR   = 2001;
+
+    struct ProgressDlgState
+    {
+        HWND hWnd = NULL;
+        HWND hParent = NULL;
+        ModernProgressController* ctrl = nullptr;
+        std::wstring caption;
+        std::wstring statusText;
+        std::wstring detailText;
+        RECT rcCancelBtn = { 0 };
+        bool hoverCancel = false;
+        bool pressedCancel = false;
+        bool workerDone = false;
+        bool workerResult = false;
+        bool isClosed = false;
+        HFONT hFontTitle = NULL;
+        HFONT hFontText = NULL;
+        HFONT hFontDetail = NULL;
+    };
+
+    LRESULT CALLBACK ModernProgressDlgProc(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lParam)
+    {
+        ProgressDlgState* pState = reinterpret_cast<ProgressDlgState*>(GetWindowLongPtrW(hWnd, GWLP_USERDATA));
+
+        switch (uMsg)
+        {
+        case WM_CREATE:
+        {
+            CREATESTRUCTW* pcs = reinterpret_cast<CREATESTRUCTW*>(lParam);
+            ProgressDlgState* st = reinterpret_cast<ProgressDlgState*>(pcs->lpCreateParams);
+            SetWindowLongPtrW(hWnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(st));
+            if (st) st->hWnd = hWnd;
+            return 0;
+        }
+
+        case WM_NCHITTEST:
+        {
+            POINT pt = { GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
+            ScreenToClient(hWnd, &pt);
+            if (pt.y < 36) return HTCAPTION;
+            return HTCLIENT;
+        }
+
+        case WM_PROGDLG_STATUS:
+        {
+            std::wstring* pStr = reinterpret_cast<std::wstring*>(lParam);
+            if (pState && pStr)
+            {
+                pState->statusText = *pStr;
+                RECT rcInv = { 20, 44, 460, 74 };
+                InvalidateRect(hWnd, &rcInv, FALSE);
+            }
+            delete pStr;
+            return 0;
+        }
+
+        case WM_PROGDLG_DETAIL:
+        {
+            std::wstring* pStr = reinterpret_cast<std::wstring*>(lParam);
+            if (pState && pStr)
+            {
+                pState->detailText = *pStr;
+                RECT rcInv = { 20, 98, 460, 124 };
+                InvalidateRect(hWnd, &rcInv, FALSE);
+            }
+            delete pStr;
+            return 0;
+        }
+
+        case WM_PROGDLG_DONE:
+            if (pState)
+            {
+                pState->workerDone = true;
+                pState->workerResult = (wParam != 0);
+                pState->isClosed = true;
+                if (pState->hParent && IsWindow(pState->hParent))
+                {
+                    EnableWindow(pState->hParent, TRUE);
+                }
+                DestroyWindow(hWnd);
+            }
+            return 0;
+
+        case WM_MOUSEMOVE:
+            if (pState)
+            {
+                POINT pt = { GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
+                bool over = (PtInRect(&pState->rcCancelBtn, pt) != FALSE);
+                if (over != pState->hoverCancel)
+                {
+                    pState->hoverCancel = over;
+                    InvalidateRect(hWnd, &pState->rcCancelBtn, FALSE);
+                }
+            }
+            return 0;
+
+        case WM_LBUTTONDOWN:
+            if (pState)
+            {
+                POINT pt = { GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
+                if (PtInRect(&pState->rcCancelBtn, pt))
+                {
+                    pState->pressedCancel = true;
+                    SetCapture(hWnd);
+                    InvalidateRect(hWnd, &pState->rcCancelBtn, FALSE);
+                }
+            }
+            return 0;
+
+        case WM_LBUTTONUP:
+            if (pState && pState->pressedCancel)
+            {
+                ReleaseCapture();
+                pState->pressedCancel = false;
+                POINT pt = { GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
+                if (PtInRect(&pState->rcCancelBtn, pt) && pState->ctrl)
+                {
+                    pState->ctrl->cancelled.store(true);
+                    pState->statusText = L"Cancelling...";
+                    InvalidateRect(hWnd, NULL, FALSE);
+                }
+                else
+                {
+                    InvalidateRect(hWnd, &pState->rcCancelBtn, FALSE);
+                }
+            }
+            return 0;
+
+        case WM_CLOSE:
+            if (pState && pState->ctrl)
+            {
+                pState->ctrl->cancelled.store(true);
+                pState->statusText = L"Cancelling...";
+                InvalidateRect(hWnd, NULL, FALSE);
+            }
+            return 0;
+
+        case WM_PAINT:
+        {
+            PAINTSTRUCT ps;
+            HDC hdc = BeginPaint(hWnd, &ps);
+            RECT rc;
+            GetClientRect(hWnd, &rc);
+
+            HDC hMemDC = CreateCompatibleDC(hdc);
+            HBITMAP hBmp = CreateCompatibleBitmap(hdc, rc.right, rc.bottom);
+            HBITMAP hOldBmp = (HBITMAP)SelectObject(hMemDC, hBmp);
+
+            // Background
+            HBRUSH hbrBg = CreateSolidBrush(UITheme::DarkBackground);
+            FillRect(hMemDC, &rc, hbrBg);
+            DeleteObject(hbrBg);
+
+            // Title Bar Strip
+            RECT rcTitleBar = { 0, 0, rc.right, 36 };
+            HBRUSH hbrTitle = CreateSolidBrush(UITheme::DarkHeaderBackground);
+            FillRect(hMemDC, &rcTitleBar, hbrTitle);
+            DeleteObject(hbrTitle);
+
+            HPEN hPenSep = CreatePen(PS_SOLID, 1, UITheme::DarkHeaderBorder);
+            HPEN hOldPen = (HPEN)SelectObject(hMemDC, hPenSep);
+            MoveToEx(hMemDC, 0, 36, NULL);
+            LineTo(hMemDC, rc.right, 36);
+            SelectObject(hMemDC, hOldPen);
+            DeleteObject(hPenSep);
+
+            SetBkMode(hMemDC, TRANSPARENT);
+
+            if (pState)
+            {
+                HFONT hOldFont = NULL;
+                if (pState->hFontTitle) hOldFont = (HFONT)SelectObject(hMemDC, pState->hFontTitle);
+                SetTextColor(hMemDC, UITheme::TextPrimary);
+                RECT rcCap = { 16, 0, rc.right - 16, 36 };
+                DrawTextW(hMemDC, pState->caption.c_str(), -1, &rcCap, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+
+                if (pState->hFontText) SelectObject(hMemDC, pState->hFontText);
+                SetTextColor(hMemDC, UITheme::TextPrimary);
+                RECT rcStatus = { 24, 48, rc.right - 24, 72 };
+                DrawTextW(hMemDC, pState->statusText.c_str(), -1, &rcStatus, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+
+                if (pState->hFontDetail) SelectObject(hMemDC, pState->hFontDetail);
+                SetTextColor(hMemDC, UITheme::TextMuted);
+                RECT rcDetail = { 24, 98, rc.right - 24, 120 };
+                DrawTextW(hMemDC, pState->detailText.c_str(), -1, &rcDetail, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+
+                // Footer strip + Cancel button
+                RECT rcFooter = { 0, rc.bottom - 52, rc.right, rc.bottom };
+                HBRUSH hbrFooter = CreateSolidBrush(RGB(24, 24, 26));
+                FillRect(hMemDC, &rcFooter, hbrFooter);
+                DeleteObject(hbrFooter);
+
+                COLORREF btnBg = pState->pressedCancel ? RGB(55, 55, 62) : (pState->hoverCancel ? RGB(50, 50, 58) : RGB(40, 40, 46));
+                COLORREF btnBorder = pState->hoverCancel ? RGB(95, 95, 108) : RGB(62, 62, 70);
+                HBRUSH hbrBtn = CreateSolidBrush(btnBg);
+                HPEN hPenBtn = CreatePen(PS_SOLID, 1, btnBorder);
+                HBRUSH hOldBr = (HBRUSH)SelectObject(hMemDC, hbrBtn);
+                hOldPen = (HPEN)SelectObject(hMemDC, hPenBtn);
+                RoundRect(hMemDC, pState->rcCancelBtn.left, pState->rcCancelBtn.top, pState->rcCancelBtn.right, pState->rcCancelBtn.bottom, 6, 6);
+                SelectObject(hMemDC, hOldPen);
+                SelectObject(hMemDC, hOldBr);
+                DeleteObject(hPenBtn);
+                DeleteObject(hbrBtn);
+
+                if (pState->hFontText) SelectObject(hMemDC, pState->hFontText);
+                SetTextColor(hMemDC, pState->ctrl && pState->ctrl->cancelled.load() ? UITheme::TextMuted : UITheme::TextPrimary);
+                DrawTextW(hMemDC, L"Cancel", -1, &pState->rcCancelBtn, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+
+                if (hOldFont) SelectObject(hMemDC, hOldFont);
+            }
+
+            BitBlt(hdc, 0, 0, rc.right, rc.bottom, hMemDC, 0, 0, SRCCOPY);
+            SelectObject(hMemDC, hOldBmp);
+            DeleteObject(hBmp);
+            DeleteDC(hMemDC);
+            EndPaint(hWnd, &ps);
+            return 0;
+        }
+        }
+
+        return DefWindowProcW(hWnd, uMsg, wParam, lParam);
+    }
+}
+
+void ModernProgress_SetStatus(ModernProgressController* ctrl, LPCWSTR lpStatusText)
+{
+    if (!ctrl || !ctrl->hDialog || !IsWindow(ctrl->hDialog) || !lpStatusText) return;
+    PostMessageW(ctrl->hDialog, WM_PROGDLG_STATUS, 0, reinterpret_cast<LPARAM>(new std::wstring(lpStatusText)));
+}
+
+void ModernProgress_SetDetail(ModernProgressController* ctrl, LPCWSTR lpDetailText)
+{
+    if (!ctrl || !ctrl->hDialog || !IsWindow(ctrl->hDialog) || !lpDetailText) return;
+    PostMessageW(ctrl->hDialog, WM_PROGDLG_DETAIL, 0, reinterpret_cast<LPARAM>(new std::wstring(lpDetailText)));
+}
+
+void ModernProgress_SetProgress(ModernProgressController* ctrl, double ratio)
+{
+    if (!ctrl || !ctrl->hProgressBar) return;
+    ModernProgressBar_SetProgress(ctrl->hProgressBar, ratio);
+}
+
+void ModernProgress_SetIndeterminate(ModernProgressController* ctrl, bool indeterminate)
+{
+    if (!ctrl || !ctrl->hProgressBar) return;
+    ModernProgressBar_SetIndeterminate(ctrl->hProgressBar, indeterminate);
+}
+
+bool ModernProgress_IsCancelled(const ModernProgressController* ctrl)
+{
+    return ctrl ? ctrl->cancelled.load() : false;
+}
+
+bool RunModernProgressDialog(
+    HWND hWndParent,
+    LPCWSTR lpCaption,
+    LPCWSTR lpInitialStatus,
+    std::function<bool(ModernProgressController*)> workerFn)
+{
+    HINSTANCE hInst = GetModuleHandleW(NULL);
+    static bool s_progClassReg = false;
+    if (!s_progClassReg)
+    {
+        WNDCLASSEXW wc = { sizeof(wc) };
+        wc.lpfnWndProc = ModernProgressDlgProc;
+        wc.hInstance = hInst;
+        wc.lpszClassName = L"ModernProgressDlgWindow";
+        wc.hCursor = LoadCursor(NULL, IDC_ARROW);
+        RegisterClassExW(&wc);
+        s_progClassReg = true;
+    }
+
+    ModernProgressController ctrl;
+    ProgressDlgState state;
+    state.hParent = hWndParent;
+    state.ctrl = &ctrl;
+    state.caption = lpCaption ? lpCaption : L"Progress";
+    state.statusText = lpInitialStatus ? lpInitialStatus : L"Working...";
+
+    const int dlgWidth = 460;
+    const int dlgHeight = 188;
+    state.rcCancelBtn = { dlgWidth - 110, dlgHeight - 40, dlgWidth - 20, dlgHeight - 12 };
+
+    state.hFontTitle = CreateFontW(-14, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
+    state.hFontText  = CreateFontW(-14, 0, 0, 0, FW_NORMAL,   FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
+    state.hFontDetail = CreateFontW(-12, 0, 0, 0, FW_NORMAL,  FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
+
+    HWND hRootParent = (hWndParent && IsWindow(hWndParent)) ? GetAncestor(hWndParent, GA_ROOT) : NULL;
+    if (!hRootParent && hWndParent && IsWindow(hWndParent)) hRootParent = hWndParent;
+
+    RECT rcParent;
+    if (hRootParent && IsWindow(hRootParent) && !IsIconic(hRootParent))
+        GetWindowRect(hRootParent, &rcParent);
+    else
+        SystemParametersInfoW(SPI_GETWORKAREA, 0, &rcParent, 0);
+
+    int posX = rcParent.left + (rcParent.right - rcParent.left - dlgWidth) / 2;
+    int posY = rcParent.top + (rcParent.bottom - rcParent.top - dlgHeight) / 2;
+
+    DWORD dwExStyle = (hWndParent && IsWindow(hWndParent)) ? WS_EX_TOOLWINDOW : (WS_EX_TOPMOST | WS_EX_TOOLWINDOW);
+    HWND hDlg = CreateWindowExW(
+        dwExStyle,
+        L"ModernProgressDlgWindow",
+        state.caption.c_str(),
+        WS_POPUP,
+        posX, posY, dlgWidth, dlgHeight,
+        hWndParent, NULL, hInst, &state);
+
+    if (!hDlg)
+    {
+        if (state.hFontTitle) DeleteObject(state.hFontTitle);
+        if (state.hFontText) DeleteObject(state.hFontText);
+        if (state.hFontDetail) DeleteObject(state.hFontDetail);
+        return workerFn ? workerFn(&ctrl) : false;
+    }
+
+    DWORD corner = 2;
+    DwmSetWindowAttribute(hDlg, (DWMWINDOWATTRIBUTE)33, &corner, sizeof(corner));
+    BOOL useDark = TRUE;
+    DwmSetWindowAttribute(hDlg, (DWMWINDOWATTRIBUTE)20, &useDark, sizeof(useDark));
+    COLORREF borderColor = RGB(55, 55, 62);
+    DwmSetWindowAttribute(hDlg, (DWMWINDOWATTRIBUTE)34, &borderColor, sizeof(borderColor));
+
+    ctrl.hDialog = hDlg;
+    ctrl.hProgressBar = CreateModernProgressBar(hDlg, 24, 78, dlgWidth - 48, 12, IDC_PROGDLG_BAR, ProgressBarStyle::Pill);
+    ModernProgressBar_SetIndeterminate(ctrl.hProgressBar, true);
+
+    if (hWndParent && IsWindow(hWndParent))
+    {
+        EnableWindow(hWndParent, FALSE);
+    }
+
+    ShowWindow(hDlg, SW_SHOW);
+    UpdateWindow(hDlg);
+
+    std::thread worker([&]() {
+        bool ok = workerFn ? workerFn(&ctrl) : false;
+        PostMessageW(hDlg, WM_PROGDLG_DONE, ok ? 1 : 0, 0);
+    });
+
+    MSG msg;
+    while (!state.isClosed && GetMessageW(&msg, NULL, 0, 0))
+    {
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+
+    if (worker.joinable()) worker.join();
+
+    if (hWndParent && IsWindow(hWndParent))
+    {
+        EnableWindow(hWndParent, TRUE);
+        SetForegroundWindow(hWndParent);
+        SetActiveWindow(hWndParent);
+        SetFocus(hWndParent);
+    }
+
+    if (state.hFontTitle) DeleteObject(state.hFontTitle);
+    if (state.hFontText) DeleteObject(state.hFontText);
+    if (state.hFontDetail) DeleteObject(state.hFontDetail);
+
+    return state.workerResult;
 }

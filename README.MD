@@ -95,6 +95,29 @@ Instantly generate dozens of realistic consists in seconds using configured pool
 
 ---
 
+## Building from Source
+
+1. Install **Visual Studio 2022/2026** with C++ desktop development and `vcpkg`.
+2. Restore static third-party dependencies (`libcurl`, `OpenSSL`, `nghttp2`, `zlib`) from `third_party/vcpkg.json`:
+   ```powershell
+   vcpkg install --triplet x64-windows-static --x-manifest-root="third_party" --x-install-root="third_party\vcpkg_installed"
+   vcpkg install --triplet x86-windows-static --x-manifest-root="third_party" --x-install-root="third_party\vcpkg_installed_x86"
+   ```
+3. Open `TrainSimConsistBuilder.sln` and build `Release | x64` or `Release | Win32`.
+
+---
+
+## Third-Party Credits
+
+This project statically links the following open-source libraries (see [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt) for full license texts):
+* **[libcurl](https://curl.se/)** (`curl` license) — HTTPS/HTTP2 update client
+* **[OpenSSL](https://www.openssl.org/)** (`Apache-2.0`) — TLS cryptography
+* **[nghttp2](https://nghttp2.org/)** (`MIT`) — HTTP/2 framing
+* **[zlib](https://zlib.net/)** (`zlib` license) — Compression
+* **[SQLite](https://www.sqlite.org/)** (`Public Domain`) — Local stock database
+
+---
+
 ## License
 
 Distributed under the **GNU General Public License v3.0 (GPLv3)**. Free and open-source forever.

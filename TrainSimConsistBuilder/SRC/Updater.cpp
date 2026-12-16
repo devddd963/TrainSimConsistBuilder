@@ -1,18 +1,21 @@
 #include "Updater.h"
 #include <windows.h>
-#include <winhttp.h>
 #include <shlwapi.h>
 #include <shellapi.h>
+#ifndef CURL_STATICLIB
+#define CURL_STATICLIB
+#endif
+#include <curl/curl.h>
 #include <string>
 #include <vector>
 #include <sstream>
 #include <fstream>
 #include <algorithm>
 #include <thread>
+#include <mutex>
 #include "../UI/ModernMessageBox.h"
 #include "AppLogging.h"
 
-#pragma comment(lib, "winhttp.lib")
 #pragma comment(lib, "shell32.lib")
 #pragma comment(lib, "shlwapi.lib")
 
@@ -136,220 +139,243 @@ namespace Updater
         return result;
     }
 
-    static bool DownloadStringWinHttp(const std::wstring& url, std::string& outContent)
+    static void EnsureCurlGlobalInit()
+    {
+        static std::once_flag initFlag;
+        std::call_once(initFlag, []() {
+            curl_global_init(CURL_GLOBAL_DEFAULT);
+        });
+    }
+
+    static std::string WideToUtf8(const std::wstring& w)
+    {
+        if (w.empty()) return std::string();
+        int len = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), (int)w.size(), nullptr, 0, nullptr, nullptr);
+        if (len <= 0) return std::string();
+        std::string out(len, '\0');
+        WideCharToMultiByte(CP_UTF8, 0, w.c_str(), (int)w.size(), &out[0], len, nullptr, nullptr);
+        return out;
+    }
+
+    static size_t CurlWriteStringCallback(void* contents, size_t size, size_t nmemb, void* userp)
+    {
+        size_t totalBytes = size * nmemb;
+        std::string* out = static_cast<std::string*>(userp);
+        out->append(static_cast<const char*>(contents), totalBytes);
+        return totalBytes;
+    }
+
+    struct CurlFileWriteContext
+    {
+        HANDLE hFile = INVALID_HANDLE_VALUE;
+        ULONGLONG totalDownloaded = 0;
+        bool writeError = false;
+    };
+
+    static size_t CurlWriteFileCallback(void* contents, size_t size, size_t nmemb, void* userp)
+    {
+        size_t totalBytes = size * nmemb;
+        CurlFileWriteContext* ctx = static_cast<CurlFileWriteContext*>(userp);
+        if (!ctx || ctx->hFile == INVALID_HANDLE_VALUE || totalBytes == 0)
+            return totalBytes;
+
+        const BYTE* ptr = static_cast<const BYTE*>(contents);
+        size_t remaining = totalBytes;
+        while (remaining > 0)
+        {
+            DWORD chunk = (remaining > 0x7FFFFFFFu) ? 0x7FFFFFFFu : static_cast<DWORD>(remaining);
+            DWORD written = 0;
+            if (!WriteFile(ctx->hFile, ptr, chunk, &written, NULL) || written != chunk)
+            {
+                ctx->writeError = true;
+                return 0;
+            }
+            ptr += written;
+            remaining -= written;
+            ctx->totalDownloaded += written;
+        }
+        return totalBytes;
+    }
+
+    static bool DownloadStringCurl(const std::wstring& url, std::string& outContent)
     {
         outContent.clear();
-        URL_COMPONENTSW urlComp = { sizeof(urlComp) };
-        wchar_t hostName[256] = { 0 };
-        wchar_t urlPath[2048] = { 0 };
-        urlComp.lpszHostName = hostName;
-        urlComp.dwHostNameLength = ARRAYSIZE(hostName);
-        urlComp.lpszUrlPath = urlPath;
-        urlComp.dwUrlPathLength = ARRAYSIZE(urlPath);
+        EnsureCurlGlobalInit();
 
-        if (!WinHttpCrackUrl(url.c_str(), (DWORD)url.length(), 0, &urlComp))
+        CURL* curl = curl_easy_init();
+        if (!curl) return false;
+
+        std::string utf8Url = WideToUtf8(url);
+        struct curl_slist* headers = nullptr;
+        headers = curl_slist_append(headers, "Cache-Control: no-cache, no-store, must-revalidate");
+        headers = curl_slist_append(headers, "Pragma: no-cache");
+        headers = curl_slist_append(headers, "Accept: application/json, */*");
+
+        curl_easy_setopt(curl, CURLOPT_URL, utf8Url.c_str());
+        curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
+        curl_easy_setopt(curl, CURLOPT_USERAGENT, "TrainSimConsistBuilder-Updater/2.0");
+        curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
+        curl_easy_setopt(curl, CURLOPT_MAXREDIRS, 10L);
+        curl_easy_setopt(curl, CURLOPT_HTTP_VERSION, CURL_HTTP_VERSION_2TLS);
+        curl_easy_setopt(curl, CURLOPT_SSL_OPTIONS, CURLSSLOPT_NATIVE_CA);
+        curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 10L);
+        curl_easy_setopt(curl, CURLOPT_TIMEOUT, 20L);
+        curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
+        curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, CurlWriteStringCallback);
+        curl_easy_setopt(curl, CURLOPT_WRITEDATA, &outContent);
+
+        CURLcode res = curl_easy_perform(curl);
+        long httpCode = 0;
+        curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &httpCode);
+
+        curl_slist_free_all(headers);
+        curl_easy_cleanup(curl);
+
+        if (res != CURLE_OK)
         {
-            LOG_ERROR("WinHttpCrackUrl failed for URL: %ls", url.c_str());
+            LOG_WARN("curl_easy_perform failed (%d: %s) for %ls", (int)res, curl_easy_strerror(res), url.c_str());
+            outContent.clear();
             return false;
         }
-
-        HINTERNET hSession = WinHttpOpen(L"TrainSimConsistBuilder-Updater/2.0",
-            WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
-            WINHTTP_NO_PROXY_NAME,
-            WINHTTP_NO_PROXY_BYPASS, 0);
-        if (!hSession) return false;
-
-        // Resilient timeouts: 8s connect, 8s send, 10s receive
-        WinHttpSetTimeouts(hSession, 8000, 8000, 10000, 15000);
-
-        HINTERNET hConnect = WinHttpConnect(hSession, hostName, urlComp.nPort, 0);
-        if (!hConnect)
+        if (httpCode != 200)
         {
-            WinHttpCloseHandle(hSession);
+            LOG_WARN("Download HTTP status code: %ld for %ls", httpCode, url.c_str());
+            outContent.clear();
             return false;
         }
-
-        DWORD dwFlags = (urlComp.nScheme == INTERNET_SCHEME_HTTPS) ? WINHTTP_FLAG_SECURE : 0;
-        HINTERNET hRequest = WinHttpOpenRequest(hConnect, L"GET", urlPath, NULL,
-            WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, dwFlags);
-        if (!hRequest)
-        {
-            WinHttpCloseHandle(hConnect);
-            WinHttpCloseHandle(hSession);
-            return false;
-        }
-
-        DWORD redirectOption = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
-        WinHttpSetOption(hRequest, WINHTTP_OPTION_REDIRECT_POLICY, &redirectOption, sizeof(redirectOption));
-
-        LPCWSTR headers = L"Cache-Control: no-cache, no-store, must-revalidate\r\nPragma: no-cache\r\nAccept: application/json, */*\r\n";
-        BOOL bSend = WinHttpSendRequest(hRequest, headers, (DWORD)-1, NULL, 0, 0, 0);
-        if (!bSend || !WinHttpReceiveResponse(hRequest, NULL))
-        {
-            WinHttpCloseHandle(hRequest);
-            WinHttpCloseHandle(hConnect);
-            WinHttpCloseHandle(hSession);
-            return false;
-        }
-
-        DWORD statusCode = 0;
-        DWORD statusSize = sizeof(statusCode);
-        WinHttpQueryHeaders(hRequest, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-            WINHTTP_HEADER_NAME_BY_INDEX, &statusCode, &statusSize, WINHTTP_NO_HEADER_INDEX);
-
-        if (statusCode != 200)
-        {
-            LOG_WARN("Download HTTP status code: %u for %ls", statusCode, url.c_str());
-            WinHttpCloseHandle(hRequest);
-            WinHttpCloseHandle(hConnect);
-            WinHttpCloseHandle(hSession);
-            return false;
-        }
-
-        char buffer[4096];
-        DWORD bytesRead = 0;
-        while (WinHttpReadData(hRequest, buffer, sizeof(buffer), &bytesRead) && bytesRead > 0)
-        {
-            outContent.append(buffer, bytesRead);
-        }
-
-        WinHttpCloseHandle(hRequest);
-        WinHttpCloseHandle(hConnect);
-        WinHttpCloseHandle(hSession);
-
         return !outContent.empty();
     }
 
-    static bool DownloadFileWinHttpOnce(const std::wstring& url, const std::wstring& destFilePath)
+    struct CurlProgressContext
     {
-        URL_COMPONENTSW urlComp = { sizeof(urlComp) };
-        wchar_t hostName[256] = { 0 };
-        wchar_t urlPath[2048] = { 0 };
-        urlComp.lpszHostName = hostName;
-        urlComp.dwHostNameLength = ARRAYSIZE(hostName);
-        urlComp.lpszUrlPath = urlPath;
-        urlComp.dwUrlPathLength = ARRAYSIZE(urlPath);
+        ModernProgressController* ctrl = nullptr;
+        ULONGLONG lastUiTick = 0;
+        bool switchedToDeterminate = false;
+    };
 
-        if (!WinHttpCrackUrl(url.c_str(), (DWORD)url.length(), 0, &urlComp))
+    static int CurlXferInfoCallback(void* clientp, curl_off_t dltotal, curl_off_t dlnow, curl_off_t /*ultotal*/, curl_off_t /*ulnow*/)
+    {
+        CurlProgressContext* pCtx = static_cast<CurlProgressContext*>(clientp);
+        if (!pCtx || !pCtx->ctrl) return 0;
+
+        if (ModernProgress_IsCancelled(pCtx->ctrl))
         {
-            LOG_ERROR("WinHttpCrackUrl failed for URL: %ls", url.c_str());
-            return false;
+            return 1; // Non-zero aborts curl transfer immediately
         }
 
-        HINTERNET hSession = WinHttpOpen(L"Mozilla/5.0 (Windows NT 10.0; Win64; x64) TrainSimConsistBuilder-Updater/2.0",
-            WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
-            WINHTTP_NO_PROXY_NAME,
-            WINHTTP_NO_PROXY_BYPASS, 0);
-        if (!hSession) return false;
-
-        // Generous timeouts for GitHub CDN redirects: 15s resolve, 15s connect, 30s send, 60s receive
-        WinHttpSetTimeouts(hSession, 15000, 15000, 30000, 60000);
-
-#ifdef WINHTTP_OPTION_ENABLE_HTTP_PROTOCOL
-        DWORD http2Flag = WINHTTP_PROTOCOL_FLAG_HTTP2;
-        WinHttpSetOption(hSession, WINHTTP_OPTION_ENABLE_HTTP_PROTOCOL, &http2Flag, sizeof(http2Flag));
-#endif
-
-        HINTERNET hConnect = WinHttpConnect(hSession, hostName, urlComp.nPort, 0);
-        if (!hConnect)
+        ULONGLONG now = GetTickCount64();
+        if (now - pCtx->lastUiTick >= 60)
         {
-            WinHttpCloseHandle(hSession);
-            return false;
+            pCtx->lastUiTick = now;
+            if (dltotal > 0)
+            {
+                double ratio = static_cast<double>(dlnow) / static_cast<double>(dltotal);
+                if (!pCtx->switchedToDeterminate)
+                {
+                    pCtx->switchedToDeterminate = true;
+                    ModernProgress_SetStatus(pCtx->ctrl, L"Downloading update package...");
+                }
+                ModernProgress_SetProgress(pCtx->ctrl, ratio);
+
+                double dlMB = static_cast<double>(dlnow) / (1024.0 * 1024.0);
+                double totMB = static_cast<double>(dltotal) / (1024.0 * 1024.0);
+                int pct = static_cast<int>(ratio * 100.0 + 0.5);
+                wchar_t szDetail[128];
+                swprintf_s(szDetail, 128, L"%.1f MB / %.1f MB (%d%%)", dlMB, totMB, pct);
+                ModernProgress_SetDetail(pCtx->ctrl, szDetail);
+            }
+            else if (dlnow > 0)
+            {
+                double dlMB = static_cast<double>(dlnow) / (1024.0 * 1024.0);
+                wchar_t szDetail[128];
+                swprintf_s(szDetail, 128, L"Downloaded %.1f MB...", dlMB);
+                ModernProgress_SetDetail(pCtx->ctrl, szDetail);
+            }
         }
+        return 0;
+    }
 
-        DWORD dwFlags = (urlComp.nScheme == INTERNET_SCHEME_HTTPS) ? WINHTTP_FLAG_SECURE : 0;
-        HINTERNET hRequest = WinHttpOpenRequest(hConnect, L"GET", urlPath, NULL,
-            WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, dwFlags);
-        if (!hRequest)
-        {
-            WinHttpCloseHandle(hConnect);
-            WinHttpCloseHandle(hSession);
-            return false;
-        }
-
-        // Automatically follow HTTP 301/302 redirects (crucial for GitHub Releases -> objects.githubusercontent.com)
-        DWORD redirectOption = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
-        WinHttpSetOption(hRequest, WINHTTP_OPTION_REDIRECT_POLICY, &redirectOption, sizeof(redirectOption));
-
-        // Do not send no-cache/no-store on binary release downloads so GitHub CDN edge cache works fast
-        LPCWSTR headers = L"Accept: */*\r\n";
-        BOOL bSend = WinHttpSendRequest(hRequest, headers, (DWORD)-1, NULL, 0, 0, 0);
-        if (!bSend || !WinHttpReceiveResponse(hRequest, NULL))
-        {
-            LOG_WARN("WinHttpSendRequest/ReceiveResponse failed (err=%lu) for %ls", GetLastError(), url.c_str());
-            WinHttpCloseHandle(hRequest);
-            WinHttpCloseHandle(hConnect);
-            WinHttpCloseHandle(hSession);
-            return false;
-        }
-
-        DWORD statusCode = 0;
-        DWORD statusSize = sizeof(statusCode);
-        WinHttpQueryHeaders(hRequest, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-            WINHTTP_HEADER_NAME_BY_INDEX, &statusCode, &statusSize, WINHTTP_NO_HEADER_INDEX);
-
-        if (statusCode != 200)
-        {
-            LOG_WARN("Download HTTP status code: %u for %ls", statusCode, url.c_str());
-            WinHttpCloseHandle(hRequest);
-            WinHttpCloseHandle(hConnect);
-            WinHttpCloseHandle(hSession);
-            return false;
-        }
-
-        ULONGLONG expectedSize = 0;
-        wchar_t clBuf[64] = { 0 };
-        DWORD clSize = sizeof(clBuf);
-        if (WinHttpQueryHeaders(hRequest, WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_HEADER_NAME_BY_INDEX, clBuf, &clSize, WINHTTP_NO_HEADER_INDEX))
-        {
-            expectedSize = _wcstoui64(clBuf, nullptr, 10);
-        }
+    static bool DownloadFileCurlOnce(const std::wstring& url, const std::wstring& destFilePath, ModernProgressController* ctrl = nullptr)
+    {
+        EnsureCurlGlobalInit();
 
         HANDLE hFile = CreateFileW(destFilePath.c_str(), GENERIC_WRITE, FILE_SHARE_READ, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
         if (hFile == INVALID_HANDLE_VALUE)
         {
-            WinHttpCloseHandle(hRequest);
-            WinHttpCloseHandle(hConnect);
-            WinHttpCloseHandle(hSession);
+            LOG_ERROR("CreateFileW failed (err=%lu) for %ls", GetLastError(), destFilePath.c_str());
             return false;
         }
 
-        BYTE buffer[32768];
-        DWORD bytesRead = 0;
-        DWORD bytesWritten = 0;
-        ULONGLONG totalDownloaded = 0;
-        bool success = true;
-
-        while (true)
+        CURL* curl = curl_easy_init();
+        if (!curl)
         {
-            if (!WinHttpReadData(hRequest, buffer, sizeof(buffer), &bytesRead))
-            {
-                LOG_WARN("WinHttpReadData failed midway (err=%lu, downloaded=%llu)", GetLastError(), totalDownloaded);
-                success = false;
-                break;
-            }
-            if (bytesRead == 0)
-            {
-                break;
-            }
-            if (!WriteFile(hFile, buffer, bytesRead, &bytesWritten, NULL) || bytesWritten != bytesRead)
-            {
-                success = false;
-                break;
-            }
-            totalDownloaded += bytesRead;
+            CloseHandle(hFile);
+            DeleteFileW(destFilePath.c_str());
+            return false;
         }
 
-        if (expectedSize > 0 && totalDownloaded != expectedSize)
+        std::string utf8Url = WideToUtf8(url);
+        CurlFileWriteContext writeCtx;
+        writeCtx.hFile = hFile;
+
+        CurlProgressContext progCtx;
+        progCtx.ctrl = ctrl;
+
+        struct curl_slist* headers = nullptr;
+        headers = curl_slist_append(headers, "Accept: */*");
+
+        curl_easy_setopt(curl, CURLOPT_URL, utf8Url.c_str());
+        curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
+        curl_easy_setopt(curl, CURLOPT_USERAGENT, "Mozilla/5.0 (Windows NT 10.0; Win64; x64) TrainSimConsistBuilder-Updater/2.0");
+        curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
+        curl_easy_setopt(curl, CURLOPT_MAXREDIRS, 10L);
+        curl_easy_setopt(curl, CURLOPT_HTTP_VERSION, CURL_HTTP_VERSION_2TLS);
+        curl_easy_setopt(curl, CURLOPT_SSL_OPTIONS, CURLSSLOPT_NATIVE_CA);
+        curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 15L);
+        curl_easy_setopt(curl, CURLOPT_LOW_SPEED_LIMIT, 1024L);
+        curl_easy_setopt(curl, CURLOPT_LOW_SPEED_TIME, 30L);
+        curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
+        curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, CurlWriteFileCallback);
+        curl_easy_setopt(curl, CURLOPT_WRITEDATA, &writeCtx);
+        if (ctrl)
         {
-            LOG_WARN("Download size mismatch: got %llu, expected %llu", totalDownloaded, expectedSize);
+            curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
+            curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, CurlXferInfoCallback);
+            curl_easy_setopt(curl, CURLOPT_XFERINFODATA, &progCtx);
+        }
+
+        CURLcode res = curl_easy_perform(curl);
+        long httpCode = 0;
+        curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &httpCode);
+        curl_off_t expectedSize = -1;
+        curl_easy_getinfo(curl, CURLINFO_CONTENT_LENGTH_DOWNLOAD_T, &expectedSize);
+
+        curl_slist_free_all(headers);
+        curl_easy_cleanup(curl);
+        CloseHandle(hFile);
+
+        bool success = true;
+        if (res != CURLE_OK)
+        {
+            LOG_WARN("curl_easy_perform failed (%d: %s, downloaded=%llu) for %ls",
+                (int)res, curl_easy_strerror(res), writeCtx.totalDownloaded, url.c_str());
             success = false;
         }
-
-        CloseHandle(hFile);
-        WinHttpCloseHandle(hRequest);
-        WinHttpCloseHandle(hConnect);
-        WinHttpCloseHandle(hSession);
+        else if (writeCtx.writeError)
+        {
+            LOG_WARN("WriteFile failed midway (downloaded=%llu)", writeCtx.totalDownloaded);
+            success = false;
+        }
+        else if (httpCode != 200)
+        {
+            LOG_WARN("Download HTTP status code: %ld for %ls", httpCode, url.c_str());
+            success = false;
+        }
+        else if (expectedSize > 0 && writeCtx.totalDownloaded != static_cast<ULONGLONG>(expectedSize))
+        {
+            LOG_WARN("Download size mismatch: got %llu, expected %lld", writeCtx.totalDownloaded, (long long)expectedSize);
+            success = false;
+        }
 
         if (!success)
         {
@@ -359,16 +385,34 @@ namespace Updater
         return true;
     }
 
-    static bool DownloadFileWinHttp(const std::wstring& url, const std::wstring& destFilePath)
+    static bool DownloadFileCurl(const std::wstring& url, const std::wstring& destFilePath, ModernProgressController* ctrl = nullptr)
     {
         constexpr int MAX_RETRIES = 3;
         for (int attempt = 1; attempt <= MAX_RETRIES; ++attempt)
         {
+            if (ModernProgress_IsCancelled(ctrl)) return false;
             LOG_INFO("Update download attempt %d/%d...", attempt, MAX_RETRIES);
-            if (DownloadFileWinHttpOnce(url, destFilePath))
+            if (ctrl)
+            {
+                ModernProgress_SetIndeterminate(ctrl, true);
+                if (attempt == 1)
+                {
+                    ModernProgress_SetStatus(ctrl, L"Connecting to download server...");
+                    ModernProgress_SetDetail(ctrl, L"Preparing download...");
+                }
+                else
+                {
+                    wchar_t szRetry[96];
+                    swprintf_s(szRetry, 96, L"Retrying download (attempt %d of %d)...", attempt, MAX_RETRIES);
+                    ModernProgress_SetStatus(ctrl, szRetry);
+                    ModernProgress_SetDetail(ctrl, L"Reconnecting...");
+                }
+            }
+            if (DownloadFileCurlOnce(url, destFilePath, ctrl))
             {
                 return true;
             }
+            if (ModernProgress_IsCancelled(ctrl)) return false;
             if (attempt < MAX_RETRIES)
             {
                 Sleep(1000 * attempt);
@@ -526,7 +570,57 @@ namespace Updater
         LOG_INFO("Downloading update package from: %ls", info.downloadUrl.c_str());
         LOG_INFO("Destination zip package: %ls", szZipDownload.c_str());
 
-        if (!DownloadFileWinHttp(info.downloadUrl, szZipDownload))
+        bool downloadOk = false;
+        bool invalidZip = false;
+        bool extractOk = false;
+        bool userCancelled = false;
+
+        RunModernProgressDialog(
+            hWndParent,
+            L"Updating Train Sim Consist Builder",
+            L"Connecting to download server...",
+            [&](ModernProgressController* ctrl) -> bool {
+                downloadOk = DownloadFileCurl(info.downloadUrl, szZipDownload, ctrl);
+                if (ModernProgress_IsCancelled(ctrl))
+                {
+                    userCancelled = true;
+                    DeleteFileW(szZipDownload.c_str());
+                    return false;
+                }
+                if (!downloadOk) return false;
+
+                ModernProgress_SetIndeterminate(ctrl, true);
+                ModernProgress_SetStatus(ctrl, L"Verifying update archive...");
+                ModernProgress_SetDetail(ctrl, L"Checking package integrity...");
+
+                HANDLE hCheck = CreateFileW(szZipDownload.c_str(), GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+                if (hCheck != INVALID_HANDLE_VALUE)
+                {
+                    DWORD zipHeader = 0;
+                    DWORD read = 0;
+                    ReadFile(hCheck, &zipHeader, 4, &read, NULL);
+                    CloseHandle(hCheck);
+                    if ((zipHeader & 0xFFFF) != 0x4B50) // 'PK'
+                    {
+                        invalidZip = true;
+                        DeleteFileW(szZipDownload.c_str());
+                        return false;
+                    }
+                }
+
+                ModernProgress_SetStatus(ctrl, L"Extracting update files...");
+                ModernProgress_SetDetail(ctrl, L"Preparing installer staging folder...");
+                LOG_INFO("Extracting update archive into staging directory: %ls", szStagingDir.c_str());
+                extractOk = ExtractZipArchive(szZipDownload, szStagingDir);
+                return extractOk;
+            });
+
+        if (userCancelled)
+        {
+            return false;
+        }
+
+        if (!downloadOk)
         {
             int res = ShowModernMessageBox(
                 hWndParent,
@@ -542,25 +636,13 @@ namespace Updater
             return false;
         }
 
-        // Verify ZIP header signature ('PK' -> 0x04034B50 or 0x06054B50)
-        HANDLE hCheck = CreateFileW(szZipDownload.c_str(), GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
-        if (hCheck != INVALID_HANDLE_VALUE)
+        if (invalidZip)
         {
-            DWORD zipHeader = 0;
-            DWORD read = 0;
-            ReadFile(hCheck, &zipHeader, 4, &read, NULL);
-            CloseHandle(hCheck);
-            if ((zipHeader & 0xFFFF) != 0x4B50) // 'PK'
-            {
-                DeleteFileW(szZipDownload.c_str());
-                ShowModernMessageBox(hWndParent, L"Downloaded file is not a valid update archive. Update aborted.", L"Security Check", MB_OK | MB_ICONERROR);
-                return false;
-            }
+            ShowModernMessageBox(hWndParent, L"Downloaded file is not a valid update archive. Update aborted.", L"Security Check", MB_OK | MB_ICONERROR);
+            return false;
         }
 
-        // Extract ZIP archive into staging folder inside AppData\Temp
-        LOG_INFO("Extracting update archive into staging directory: %ls", szStagingDir.c_str());
-        if (!ExtractZipArchive(szZipDownload, szStagingDir))
+        if (!extractOk)
         {
             DeleteFileW(szZipDownload.c_str());
             ShowModernMessageBox(hWndParent, L"Failed to extract update files from downloaded archive.", L"Extraction Error", MB_OK | MB_ICONERROR);
@@ -658,18 +740,18 @@ namespace Updater
 
             std::string jsonContent;
             // 1. Primary: Direct GitHub Pages CDN edge (devddd963.github.io)
-            bool downloaded = DownloadStringWinHttp(std::wstring(VERSION_JSON_PRIMARY_URL) + cacheBuster, jsonContent);
+            bool downloaded = DownloadStringCurl(std::wstring(VERSION_JSON_PRIMARY_URL) + cacheBuster, jsonContent);
 
             // 2. Secondary: jsDelivr Edge CDN
             if (!downloaded || jsonContent.empty())
             {
-                downloaded = DownloadStringWinHttp(std::wstring(VERSION_JSON_FALLBACK_URL1) + cacheBuster, jsonContent);
+                downloaded = DownloadStringCurl(std::wstring(VERSION_JSON_FALLBACK_URL1) + cacheBuster, jsonContent);
             }
 
             // 3. Tertiary: Direct GitHub Raw
             if (!downloaded || jsonContent.empty())
             {
-                downloaded = DownloadStringWinHttp(std::wstring(VERSION_JSON_FALLBACK_URL2) + cacheBuster, jsonContent);
+                downloaded = DownloadStringCurl(std::wstring(VERSION_JSON_FALLBACK_URL2) + cacheBuster, jsonContent);
             }
 
             if (!downloaded || jsonContent.empty())

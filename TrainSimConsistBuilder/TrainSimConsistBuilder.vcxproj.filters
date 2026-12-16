@@ -191,6 +191,9 @@
     <ClCompile Include="UI\ModernMessageBox.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
+    <ClCompile Include="UI\ProgressBar.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
     <ClCompile Include="UI\VisualConsistView.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>

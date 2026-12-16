@@ -830,7 +830,7 @@ DWORD WINAPI StockScannerThreadProc(LPVOID lpParam)
         EnterCriticalSection(&g_StockCacheCS);
         g_StockCache = currentCache;
         LeaveCriticalSection(&g_StockCacheCS);
-        PostMessageW(hWndParent, WM_STOCK_SCAN_PROGRESS, (WPARAM)currentCache.size(), (LPARAM)diskEntries.size());
+        PostMessageW(hWndParent, WM_STOCK_SCAN_PROGRESS, 0, (LPARAM)diskEntries.size());
     }
 
     // Phase 2: Silent parallel verification directly from .eng/.wag + include(...) files on disk
@@ -925,13 +925,16 @@ DWORD WINAPI StockScannerThreadProc(LPVOID lpParam)
                     localParsed.clear();
 
                     uint64_t now = GetTickCount64();
-                    if ((pendingVisualChanges || bForceRescan) && (now - lastStreamTime >= 100))
+                    if (now - lastStreamTime >= 80)
                     {
                         lastStreamTime = now;
-                        pendingVisualChanges = false;
-                        EnterCriticalSection(&g_StockCacheCS);
-                        g_StockCache = currentCache;
-                        LeaveCriticalSection(&g_StockCacheCS);
+                        if (pendingVisualChanges || bForceRescan)
+                        {
+                            pendingVisualChanges = false;
+                            EnterCriticalSection(&g_StockCacheCS);
+                            g_StockCache = currentCache;
+                            LeaveCriticalSection(&g_StockCacheCS);
+                        }
                         PostMessageW(hWndParent, WM_STOCK_SCAN_PROGRESS, (WPARAM)done, (LPARAM)diskEntries.size());
                     }
                 }
@@ -996,7 +999,7 @@ DWORD WINAPI StockScannerThreadProc(LPVOID lpParam)
         LOG_INFO("Hybrid Stock Sync complete: %zu items active (+%zu new, ~%zu updated, -%zu deleted).",
             totalScanned, toInsert.size(), toUpdate.size(), toDelete.size());
 
-        PostMessageW(hWndParent, WM_STOCK_SCAN_COMPLETE, (WPARAM)((bForceRescan || dbMap.empty()) ? 1 : 0), 0);
+        PostMessageW(hWndParent, WM_STOCK_SCAN_COMPLETE, 1, 0);
     }
 
     return 0;

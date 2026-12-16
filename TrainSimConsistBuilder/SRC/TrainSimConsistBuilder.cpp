@@ -11,6 +11,7 @@ ActivePane g_ActivePane = PANE_CONSIST;
 #include "../UI/UITheme.h"
 #include "../UI/CustomTreeView.h"
 #include "../UI/ModernEditControl.h"
+#include "../UI/ProgressBar.h"
 #include <vector>
 #include <string>
 #include <sstream>
@@ -1725,6 +1726,9 @@ struct ConsistHealthBatchPayload {
 static std::vector<ScannedConsist> g_ScannedConsistsCache;
 static std::atomic<uint64_t> g_ConsistScanGeneration{ 0 };
 static size_t g_ConsistCheckedCount = 0;
+static bool   g_StockScanActive = false;
+static size_t g_StockScanCurrent = 0;
+static size_t g_StockScanTotal = 0;
 static size_t g_ConsistTotalCount = 0;
 
 static int g_PendingConsistScrollY = -1;
@@ -3126,6 +3130,22 @@ LRESULT CALLBACK ConsistHeaderSubclassProc(HWND hWnd, UINT uMsg, WPARAM wParam, 
             return HTTRANSPARENT;
         }
     }
+    else if (uMsg == WM_PAINT)
+    {
+        LRESULT res = DefSubclassProc(hWnd, uMsg, wParam, lParam);
+        if (g_ConsistTotalCount > 0 && g_ConsistCheckedCount < g_ConsistTotalCount && (g_ActiveTab == 0 || g_ActiveTab == 2))
+        {
+            RECT rcClient;
+            GetClientRect(hWnd, &rcClient);
+            HDC hdc = GetDC(hWnd);
+            if (hdc)
+            {
+                ProgressBar::DrawCounts(hdc, rcClient, g_ConsistCheckedCount, g_ConsistTotalCount, g_ActivePane == PANE_CONSIST, ProgressBarStyle::Strip);
+                ReleaseDC(hWnd, hdc);
+            }
+        }
+        return res;
+    }
     else if (uMsg == WM_LBUTTONDOWN)
     {
         HWND hParent = GetParent(hWnd);
@@ -3961,7 +3981,16 @@ LRESULT CALLBACK StockHeaderSubclassProc(HWND hWnd, UINT uMsg, WPARAM wParam, LP
                 else if (item.szExtension == L".wag") wagonCount++;
             }
             LeaveCriticalSection(&g_StockCacheCS);
-            swprintf_s(szSummary, 256, L"[ Total: %d \x00B7 Engines: %d \x00B7 Wagons: %d ]", totalItems, engineCount, wagonCount);
+            if (g_StockScanActive && g_StockScanTotal > 0)
+            {
+                int pct = static_cast<int>((static_cast<double>(g_StockScanCurrent) / static_cast<double>(g_StockScanTotal)) * 100.0 + 0.5);
+                swprintf_s(szSummary, 256, L"[ Scanning %zu / %zu (%d%%) \x00B7 Total: %d \x00B7 Engines: %d \x00B7 Wagons: %d ]",
+                    g_StockScanCurrent, g_StockScanTotal, pct, totalItems, engineCount, wagonCount);
+            }
+            else
+            {
+                swprintf_s(szSummary, 256, L"[ Total: %d \x00B7 Engines: %d \x00B7 Wagons: %d ]", totalItems, engineCount, wagonCount);
+            }
         }
         else
         {
@@ -4005,6 +4034,11 @@ LRESULT CALLBACK StockHeaderSubclassProc(HWND hWnd, UINT uMsg, WPARAM wParam, LP
                 SetTextColor(hMemDC, textPill);
                 DrawTextW(hMemDC, btnLabels[m], -1, &rcBtn, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
             }
+        }
+
+        if (g_StockDeckTab == STOCK_DECK_ROLLING_STOCK && g_StockScanActive && g_StockScanTotal > 0)
+        {
+            ProgressBar::DrawCounts(hMemDC, rc, g_StockScanCurrent, g_StockScanTotal, isActive, ProgressBarStyle::Strip);
         }
 
         if (hOldFont) SelectObject(hMemDC, hOldFont);
@@ -10107,6 +10141,8 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
                     else
                         swprintf_s(szHeader, 160, L"  Consists Manager [ Total: %d • Checking %zu / %zu... ]", g_ConsistList.GetItemCount(), g_ConsistCheckedCount, g_ConsistTotalCount);
                     SetWindowTextW(g_hConsistHeader, szHeader);
+                    InvalidateRect(g_hConsistHeader, NULL, FALSE);
+                    UpdateWindow(g_hConsistHeader);
                 }
             }
             delete pBatch;
@@ -10129,6 +10165,10 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
 
     case WM_STOCK_SCAN_COMPLETE:
     {
+        g_StockScanActive = false;
+        g_StockScanCurrent = 0;
+        g_StockScanTotal = 0;
+
         EnterCriticalSection(&g_StockCacheCS);
         int totalItems = (int)g_StockCache.size();
         int engineCount = 0;
@@ -10179,6 +10219,9 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
     {
         size_t current = (size_t)wParam;
         size_t total = (size_t)lParam;
+        g_StockScanActive = true;
+        g_StockScanCurrent = current;
+        g_StockScanTotal = total;
         if (g_hStockHeader)
         {
             wchar_t szStockHeader[128];
@@ -10191,6 +10234,7 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
                 swprintf_s(szStockHeader, 128, L"  Stock Library [ Scanning... %zu items ]", current);
             }
             SetWindowTextW(g_hStockHeader, szStockHeader);
+            InvalidateRect(g_hStockHeader, NULL, FALSE);
         }
 
         if (g_hCategoryTree)

@@ -84,15 +84,15 @@
     <ClCompile>
       <WarningLevel>Level3</WarningLevel>
       <SDLCheck>true</SDLCheck>
-      <PreprocessorDefinitions>WIN32;_DEBUG;_WINDOWS;TSCBCORE_EXPORTS;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <PreprocessorDefinitions>WIN32;_DEBUG;_WINDOWS;TSCBCORE_EXPORTS;CURL_STATICLIB;%(PreprocessorDefinitions)</PreprocessorDefinitions>
       <ConformanceMode>true</ConformanceMode>
       <LanguageStandard>stdcpp20</LanguageStandard>
-      <AdditionalIncludeDirectories>$(ProjectDir)..\TSCBResources;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <AdditionalIncludeDirectories>$(ProjectDir)..\TSCBResources;$(ProjectDir)..\third_party\vcpkg_installed_x86\x86-windows-static\include;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
     </ClCompile>
     <Link>
       <SubSystem>Windows</SubSystem>
       <GenerateDebugInformation>true</GenerateDebugInformation>
-      <AdditionalDependencies>$(ProjectDir)..\TSCBResources\Debug\TSCBResources32.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalDependencies>$(ProjectDir)..\TSCBResources\Debug\TSCBResources32.lib;$(ProjectDir)..\third_party\vcpkg_installed_x86\x86-windows-static\debug\lib\libcurl-d.lib;$(ProjectDir)..\third_party\vcpkg_installed_x86\x86-windows-static\debug\lib\libssl.lib;$(ProjectDir)..\third_party\vcpkg_installed_x86\x86-windows-static\debug\lib\libcrypto.lib;$(ProjectDir)..\third_party\vcpkg_installed_x86\x86-windows-static\debug\lib\nghttp2.lib;$(ProjectDir)..\third_party\vcpkg_installed_x86\x86-windows-static\debug\lib\libzsd.lib;ws2_32.lib;wldap32.lib;crypt32.lib;normaliz.lib;bcrypt.lib;iphlpapi.lib;secur32.lib;%(AdditionalDependencies)</AdditionalDependencies>
     </Link>
     <Manifest>
       <EnableSegmentHeap>true</EnableSegmentHeap>
@@ -104,12 +104,12 @@
       <FunctionLevelLinking>true</FunctionLevelLinking>
       <IntrinsicFunctions>true</IntrinsicFunctions>
       <SDLCheck>true</SDLCheck>
-      <PreprocessorDefinitions>WIN32;NDEBUG;_WINDOWS;TSCBCORE_EXPORTS;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <PreprocessorDefinitions>WIN32;NDEBUG;_WINDOWS;TSCBCORE_EXPORTS;CURL_STATICLIB;%(PreprocessorDefinitions)</PreprocessorDefinitions>
       <ConformanceMode>true</ConformanceMode>
       <LanguageStandard>stdcpp20</LanguageStandard>
       <RuntimeLibrary>MultiThreaded</RuntimeLibrary>
       <AdditionalOptions>/utf-8 %(AdditionalOptions)</AdditionalOptions>
-      <AdditionalIncludeDirectories>$(ProjectDir)..\TSCBResources;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <AdditionalIncludeDirectories>$(ProjectDir)..\TSCBResources;$(ProjectDir)..\third_party\vcpkg_installed_x86\x86-windows-static\include;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
     </ClCompile>
     <Link>
       <SubSystem>Windows</SubSystem>
@@ -117,7 +117,7 @@
       <OptimizeReferences>true</OptimizeReferences>
       <GenerateDebugInformation>true</GenerateDebugInformation>
       <LargeAddressAware>true</LargeAddressAware>
-      <AdditionalDependencies>$(ProjectDir)..\TSCBResources\Release\TSCBResources32.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalDependencies>$(ProjectDir)..\TSCBResources\Release\TSCBResources32.lib;$(ProjectDir)..\third_party\vcpkg_installed_x86\x86-windows-static\lib\libcurl.lib;$(ProjectDir)..\third_party\vcpkg_installed_x86\x86-windows-static\lib\libssl.lib;$(ProjectDir)..\third_party\vcpkg_installed_x86\x86-windows-static\lib\libcrypto.lib;$(ProjectDir)..\third_party\vcpkg_installed_x86\x86-windows-static\lib\nghttp2.lib;$(ProjectDir)..\third_party\vcpkg_installed_x86\x86-windows-static\lib\libzs.lib;ws2_32.lib;wldap32.lib;crypt32.lib;normaliz.lib;bcrypt.lib;iphlpapi.lib;secur32.lib;%(AdditionalDependencies)</AdditionalDependencies>
     </Link>
     <Manifest>
       <EnableSegmentHeap>true</EnableSegmentHeap>
@@ -130,17 +130,17 @@
     <ClCompile>
       <WarningLevel>Level3</WarningLevel>
       <SDLCheck>true</SDLCheck>
-      <PreprocessorDefinitions>_DEBUG;_WINDOWS;TSCBCORE_EXPORTS;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <PreprocessorDefinitions>_DEBUG;_WINDOWS;TSCBCORE_EXPORTS;CURL_STATICLIB;%(PreprocessorDefinitions)</PreprocessorDefinitions>
       <ConformanceMode>true</ConformanceMode>
       <LanguageStandard>stdcpp20</LanguageStandard>
       <RuntimeLibrary>MultiThreadedDebug</RuntimeLibrary>
       <AdditionalOptions>/utf-8 %(AdditionalOptions)</AdditionalOptions>
-      <AdditionalIncludeDirectories>$(ProjectDir)..\TSCBResources;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <AdditionalIncludeDirectories>$(ProjectDir)..\TSCBResources;$(ProjectDir)..\third_party\vcpkg_installed\x64-windows-static\include;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
     </ClCompile>
     <Link>
       <SubSystem>Windows</SubSystem>
       <GenerateDebugInformation>true</GenerateDebugInformation>
-      <AdditionalDependencies>$(ProjectDir)..\TSCBResources\x64\Debug\TSCBResources64.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalDependencies>$(ProjectDir)..\TSCBResources\x64\Debug\TSCBResources64.lib;$(ProjectDir)..\third_party\vcpkg_installed\x64-windows-static\debug\lib\libcurl-d.lib;$(ProjectDir)..\third_party\vcpkg_installed\x64-windows-static\debug\lib\libssl.lib;$(ProjectDir)..\third_party\vcpkg_installed\x64-windows-static\debug\lib\libcrypto.lib;$(ProjectDir)..\third_party\vcpkg_installed\x64-windows-static\debug\lib\nghttp2.lib;$(ProjectDir)..\third_party\vcpkg_installed\x64-windows-static\debug\lib\libzsd.lib;ws2_32.lib;wldap32.lib;crypt32.lib;normaliz.lib;bcrypt.lib;iphlpapi.lib;secur32.lib;%(AdditionalDependencies)</AdditionalDependencies>
     </Link>
     <Manifest>
       <EnableSegmentHeap>true</EnableSegmentHeap>
@@ -152,19 +152,19 @@
       <FunctionLevelLinking>true</FunctionLevelLinking>
       <IntrinsicFunctions>true</IntrinsicFunctions>
       <SDLCheck>true</SDLCheck>
-      <PreprocessorDefinitions>NDEBUG;_WINDOWS;TSCBCORE_EXPORTS;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <PreprocessorDefinitions>NDEBUG;_WINDOWS;TSCBCORE_EXPORTS;CURL_STATICLIB;%(PreprocessorDefinitions)</PreprocessorDefinitions>
       <ConformanceMode>true</ConformanceMode>
       <LanguageStandard>stdcpp20</LanguageStandard>
       <RuntimeLibrary>MultiThreaded</RuntimeLibrary>
       <AdditionalOptions>/utf-8 %(AdditionalOptions)</AdditionalOptions>
-      <AdditionalIncludeDirectories>$(ProjectDir)..\TSCBResources;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <AdditionalIncludeDirectories>$(ProjectDir)..\TSCBResources;$(ProjectDir)..\third_party\vcpkg_installed\x64-windows-static\include;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
     </ClCompile>
     <Link>
       <SubSystem>Windows</SubSystem>
       <EnableCOMDATFolding>true</EnableCOMDATFolding>
       <OptimizeReferences>true</OptimizeReferences>
       <GenerateDebugInformation>true</GenerateDebugInformation>
-      <AdditionalDependencies>$(ProjectDir)..\TSCBResources\x64\Release\TSCBResources64.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalDependencies>$(ProjectDir)..\TSCBResources\x64\Release\TSCBResources64.lib;$(ProjectDir)..\third_party\vcpkg_installed\x64-windows-static\lib\libcurl.lib;$(ProjectDir)..\third_party\vcpkg_installed\x64-windows-static\lib\libssl.lib;$(ProjectDir)..\third_party\vcpkg_installed\x64-windows-static\lib\libcrypto.lib;$(ProjectDir)..\third_party\vcpkg_installed\x64-windows-static\lib\nghttp2.lib;$(ProjectDir)..\third_party\vcpkg_installed\x64-windows-static\lib\libzs.lib;ws2_32.lib;wldap32.lib;crypt32.lib;normaliz.lib;bcrypt.lib;iphlpapi.lib;secur32.lib;%(AdditionalDependencies)</AdditionalDependencies>
     </Link>
     <Manifest>
       <EnableSegmentHeap>true</EnableSegmentHeap>
@@ -195,6 +195,7 @@
     <ClInclude Include="UI\UITheme.h" />
     <ClInclude Include="SRC\ConsistWriter.h" />
     <ClInclude Include="UI\ModernMessageBox.h" />
+    <ClInclude Include="UI\ProgressBar.h" />
     <ClInclude Include="UI\VisualConsistView.h" />
     <ClInclude Include="UI\ClassicConsistView.h" />
     <ClInclude Include="UI\ModernContextMenu.h" />
@@ -262,6 +263,7 @@
     <ClCompile Include="SRC\TenderParser.cpp" />
     <ClCompile Include="SRC\ConsistWriter.cpp" />
     <ClCompile Include="UI\ModernMessageBox.cpp" />
+    <ClCompile Include="UI\ProgressBar.cpp" />
     <ClCompile Include="UI\VisualConsistView.cpp" />
     <ClCompile Include="UI\ClassicConsistView.cpp" />
     <ClCompile Include="UI\UnitPreviewCard.cpp" />

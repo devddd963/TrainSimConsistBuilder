@@ -1,0 +1,16 @@
+{
+  "name": "tscb-deps",
+  "version": "1.0.0",
+  "dependencies": [
+    {
+      "name": "curl",
+      "default-features": false,
+      "features": [
+        "ssl",
+        "openssl",
+        "http2"
+      ]
+    }
+  ],
+  "builtin-baseline": "69ccac13b144635f9144fc2aa83767c0b9d6a056"
+}
