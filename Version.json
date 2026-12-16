@@ -1,6 +1,6 @@
 {
   "version": "9.6.0",
-  "build": 99363,
+  "build": 99366,
   "changelog": "\n\n1. Consist Manager: Replaced SQLite consist caching with an instant two-phase live scanner that displays all .con files immediately with extensions and evaluates unit health in parallel in the background.\n\n2. Rolling Stock Manager: Added a hybrid two-phase scanner (instant .eng/.wag snapshot with silent background verification and diff-only SQLite sync), a live TRAINS\\TRAINSET directory watcher, and updated the RollingStock table schema to support same-name .eng and .wag files.\n\n3. Stock Categorization & Display: Added Uncategorized fallback for files missing a Type block (with Type column filter support), removed region-specific filename guessing from Stock Inspector, and included .eng/.wag extensions in the Rolling Stock Name column and search.\n\n4. 3D Views Live Reload: Added scoped live hot-reload for .ace, .dds, .s, .eng, .wag, and .inc edits plus F5 manual reload (preserving camera orbit) across Unit Preview, Visual Consist View, and 3D Visual Studio.\n\n5. 3D Visual Studio: Added a Textures dropdown with collapsible ORTSFreightAnims groups for live texture toggling, and replaced the FAYT overlay with a ModernEditControl search bar above the asset tree.\n\n6. Dropdown Menu: Removed system-wide topmost behavior and added auto-dismissal when switching to other applications.",
   "download_url": "https://github.com/devddd963/TrainSimConsistBuilder/releases/latest/download/TrainSimConsistBuilder.zip"
 }

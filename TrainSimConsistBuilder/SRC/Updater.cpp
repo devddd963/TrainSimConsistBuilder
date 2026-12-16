@@ -220,7 +220,7 @@ namespace Updater
         return !outContent.empty();
     }
 
-    static bool DownloadFileWinHttp(const std::wstring& url, const std::wstring& destFilePath)
+    static bool DownloadFileWinHttpOnce(const std::wstring& url, const std::wstring& destFilePath)
     {
         URL_COMPONENTSW urlComp = { sizeof(urlComp) };
         wchar_t hostName[256] = { 0 };
@@ -236,14 +236,19 @@ namespace Updater
             return false;
         }
 
-        HINTERNET hSession = WinHttpOpen(L"TrainSimConsistBuilder-Updater/2.0",
+        HINTERNET hSession = WinHttpOpen(L"Mozilla/5.0 (Windows NT 10.0; Win64; x64) TrainSimConsistBuilder-Updater/2.0",
             WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
             WINHTTP_NO_PROXY_NAME,
             WINHTTP_NO_PROXY_BYPASS, 0);
         if (!hSession) return false;
 
-        // Modern timeouts: 5s connect, 5s send, 10s receive
-        WinHttpSetTimeouts(hSession, 5000, 5000, 10000, 15000);
+        // Generous timeouts for GitHub CDN redirects: 15s resolve, 15s connect, 30s send, 60s receive
+        WinHttpSetTimeouts(hSession, 15000, 15000, 30000, 60000);
+
+#ifdef WINHTTP_OPTION_ENABLE_HTTP_PROTOCOL
+        DWORD http2Flag = WINHTTP_PROTOCOL_FLAG_HTTP2;
+        WinHttpSetOption(hSession, WINHTTP_OPTION_ENABLE_HTTP_PROTOCOL, &http2Flag, sizeof(http2Flag));
+#endif
 
         HINTERNET hConnect = WinHttpConnect(hSession, hostName, urlComp.nPort, 0);
         if (!hConnect)
@@ -262,15 +267,16 @@ namespace Updater
             return false;
         }
 
-        // Automatically follow HTTP 301/302 redirects (crucial for GitHub Releases and raw redirects)
+        // Automatically follow HTTP 301/302 redirects (crucial for GitHub Releases -> objects.githubusercontent.com)
         DWORD redirectOption = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
         WinHttpSetOption(hRequest, WINHTTP_OPTION_REDIRECT_POLICY, &redirectOption, sizeof(redirectOption));
 
-        // Strict cache-busting headers to prevent Fastly/proxy caching
-        LPCWSTR headers = L"Cache-Control: no-cache, no-store, must-revalidate\r\nPragma: no-cache\r\nAccept: */*\r\n";
+        // Do not send no-cache/no-store on binary release downloads so GitHub CDN edge cache works fast
+        LPCWSTR headers = L"Accept: */*\r\n";
         BOOL bSend = WinHttpSendRequest(hRequest, headers, (DWORD)-1, NULL, 0, 0, 0);
         if (!bSend || !WinHttpReceiveResponse(hRequest, NULL))
         {
+            LOG_WARN("WinHttpSendRequest/ReceiveResponse failed (err=%lu) for %ls", GetLastError(), url.c_str());
             WinHttpCloseHandle(hRequest);
             WinHttpCloseHandle(hConnect);
             WinHttpCloseHandle(hSession);
@@ -291,6 +297,14 @@ namespace Updater
             return false;
         }
 
+        ULONGLONG expectedSize = 0;
+        wchar_t clBuf[64] = { 0 };
+        DWORD clSize = sizeof(clBuf);
+        if (WinHttpQueryHeaders(hRequest, WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_HEADER_NAME_BY_INDEX, clBuf, &clSize, WINHTTP_NO_HEADER_INDEX))
+        {
+            expectedSize = _wcstoui64(clBuf, nullptr, 10);
+        }
+
         HANDLE hFile = CreateFileW(destFilePath.c_str(), GENERIC_WRITE, FILE_SHARE_READ, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
         if (hFile == INVALID_HANDLE_VALUE)
         {
@@ -300,18 +314,36 @@ namespace Updater
             return false;
         }
 
-        BYTE buffer[8192];
+        BYTE buffer[32768];
         DWORD bytesRead = 0;
         DWORD bytesWritten = 0;
+        ULONGLONG totalDownloaded = 0;
         bool success = true;
 
-        while (WinHttpReadData(hRequest, buffer, sizeof(buffer), &bytesRead) && bytesRead > 0)
+        while (true)
         {
+            if (!WinHttpReadData(hRequest, buffer, sizeof(buffer), &bytesRead))
+            {
+                LOG_WARN("WinHttpReadData failed midway (err=%lu, downloaded=%llu)", GetLastError(), totalDownloaded);
+                success = false;
+                break;
+            }
+            if (bytesRead == 0)
+            {
+                break;
+            }
             if (!WriteFile(hFile, buffer, bytesRead, &bytesWritten, NULL) || bytesWritten != bytesRead)
             {
                 success = false;
                 break;
             }
+            totalDownloaded += bytesRead;
+        }
+
+        if (expectedSize > 0 && totalDownloaded != expectedSize)
+        {
+            LOG_WARN("Download size mismatch: got %llu, expected %llu", totalDownloaded, expectedSize);
+            success = false;
         }
 
         CloseHandle(hFile);
@@ -325,6 +357,24 @@ namespace Updater
             return false;
         }
         return true;
+    }
+
+    static bool DownloadFileWinHttp(const std::wstring& url, const std::wstring& destFilePath)
+    {
+        constexpr int MAX_RETRIES = 3;
+        for (int attempt = 1; attempt <= MAX_RETRIES; ++attempt)
+        {
+            LOG_INFO("Update download attempt %d/%d...", attempt, MAX_RETRIES);
+            if (DownloadFileWinHttpOnce(url, destFilePath))
+            {
+                return true;
+            }
+            if (attempt < MAX_RETRIES)
+            {
+                Sleep(1000 * attempt);
+            }
+        }
+        return false;
     }
 
     static bool ParseVersionJsonString(const std::string& json, UpdateInfo& outInfo)
@@ -478,7 +528,17 @@ namespace Updater
 
         if (!DownloadFileWinHttp(info.downloadUrl, szZipDownload))
         {
-            ShowModernMessageBox(hWndParent, L"Unable to download update package. Please check your internet connection.", L"Update Download Failed", MB_OK | MB_ICONERROR);
+            int res = ShowModernMessageBox(
+                hWndParent,
+                L"Unable to download the update package automatically after multiple attempts.\n\n"
+                L"Would you like to open the GitHub Releases page in your browser to download it manually?",
+                L"Update Download Failed",
+                MB_YESNO | MB_ICONERROR
+            );
+            if (res == IDYES)
+            {
+                ShellExecuteW(NULL, L"open", L"https://github.com/devddd963/TrainSimConsistBuilder/releases/latest", NULL, NULL, SW_SHOWNORMAL);
+            }
             return false;
         }
 
